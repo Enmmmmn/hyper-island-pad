@@ -1,0 +1,605 @@
+package com.hyper.island.pad;
+
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
+import android.content.Context;
+import android.graphics.RenderEffect;
+import android.graphics.Shader;
+import android.os.Looper;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.PathInterpolator;
+
+import java.lang.ref.WeakReference;
+import java.util.Collections;
+import java.util.Iterator;
+import java.util.Set;
+import java.util.WeakHashMap;
+
+/**
+ * Shared in-process state bridge between SystemUI hooks (MiuiSystemUI ClassLoader)
+ * and Plugin hooks (MIUISystemUIPlugin ClassLoader), both running in com.android.systemui.
+ */
+final class PadIslandBridge {
+
+    static final class PadViewState {
+        String dataKey;
+        int padMarginWidth;
+        int padTransX;
+        int padIslandWidth;
+        int padHeight;
+        boolean padNoPropOnce = true;
+    }
+
+    private static final WeakHashMap<Object, PadViewState> VIEW_STATES = new WeakHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, PadViewState> KEY_STATES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Set<Object> TRACKED_CONTENT_VIEWS =
+            Collections.newSetFromMap(new WeakHashMap<>());
+
+    private static volatile int statusBarDatePosX = -1;
+    private static volatile int statusBarDateMarginTop = 0;
+    private static volatile int padClockWidth = 0;
+    private static volatile int padExpandedWidth = 0;
+
+    private static volatile WeakReference<View> padClockViewRef = new WeakReference<>(null);
+    private static volatile WeakReference<Object> stretchAnimRef = new WeakReference<>(null);
+    private static volatile WeakReference<Object> activeBigIslandViewRef = new WeakReference<>(null);
+    private static volatile WeakReference<Object> windowViewControllerRef = new WeakReference<>(null);
+
+    private static volatile boolean leftPadIslandShowing = false;
+    private static volatile int activePadIslandWidth = 0;
+    private static volatile boolean notifSwipeHidden = false;
+    private static volatile boolean ccSwipeHidden = false;
+    private static volatile boolean lastSysUiNotifAppearance = false;
+    private static volatile boolean lastDispatchedPanelHidden = false;
+    private static final ThreadLocal<Boolean> DISPATCHING_SHADE =
+            ThreadLocal.withInitial(() -> Boolean.FALSE);
+    private static volatile boolean lastAppliedPadStretchShowing = false;
+    private static volatile float lastAppliedNotifTx = Float.NaN;
+    private static ValueAnimator padClockBlurAnimator = null;
+    private static boolean padClockAnimatingToHide = false;
+    private static float padClockHideProgress = 0f; // 0 = visible/clear, 1 = hidden/blurred
+
+    private static final DecelerateInterpolator DECEL = new DecelerateInterpolator(1.5f);
+    // Distinct curves for "sink into center" (hide) and "emerge/pop from center" (show):
+    // hide: smooth ease-in-out; show: gentle spring overshoot (y2=1.08) so text subtly pops outward.
+    private static final PathInterpolator PAD_CLOCK_HIDE_CURVE = new PathInterpolator(0.38f, 0.0f, 0.22f, 1.0f);
+    private static final PathInterpolator PAD_CLOCK_SHOW_CURVE = new PathInterpolator(0.22f, 0.0f, 0.18f, 1.08f);
+    private static final float PAD_CLOCK_MAX_BLUR_PX = 30.0f;
+    private static final float PAD_CLOCK_MIN_SCALE = 0.55f; // 45% shrink toward center for clear depth
+    private static final long PAD_CLOCK_HIDE_DURATION_MS = 420L;
+    private static final long PAD_CLOCK_SHOW_DURATION_MS = 460L;
+
+    private PadIslandBridge() {}
+
+    static synchronized PadViewState getOrCreateState(Object contentView) {
+        PadViewState st = VIEW_STATES.get(contentView);
+        if (st == null) {
+            st = new PadViewState();
+            VIEW_STATES.put(contentView, st);
+        }
+        TRACKED_CONTENT_VIEWS.add(contentView);
+        return st;
+    }
+
+    static synchronized PadViewState getState(Object contentView) {
+        return VIEW_STATES.get(contentView);
+    }
+
+    static void registerStateKey(PadViewState st, Object islandData) {
+        if (st == null || islandData == null) return;
+        Object keyObj = ReflectUtil.invoke(islandData, "getKey");
+        if (keyObj instanceof String && !((String) keyObj).isEmpty()) {
+            String key = (String) keyObj;
+            st.dataKey = key;
+            KEY_STATES.put(key, st);
+        }
+    }
+
+    static synchronized PadViewState findStateByData(Object islandData) {
+        if (islandData == null) return null;
+        Object keyObj = ReflectUtil.invoke(islandData, "getKey");
+        if (keyObj instanceof String) {
+            PadViewState byKey = KEY_STATES.get(keyObj);
+            if (byKey != null) return byKey;
+        }
+        for (Object v : TRACKED_CONTENT_VIEWS) {
+            if (v == null) continue;
+            Object data = ReflectUtil.getField(v, "currentIslandData");
+            if (data == islandData) {
+                return VIEW_STATES.get(v);
+            }
+            if (keyObj instanceof String && data != null) {
+                Object dk = ReflectUtil.invoke(data, "getKey");
+                if (keyObj.equals(dk)) {
+                    return VIEW_STATES.get(v);
+                }
+            }
+        }
+        return null;
+    }
+
+    static boolean isPadNoPropOnce(Object islandData) {
+        if (islandData == null) return true;
+        Object props = ReflectUtil.invoke(islandData, "getProperties");
+        if (props instanceof Integer) {
+            return ((Integer) props) != 0;
+        }
+        return true;
+    }
+
+    static boolean isContentViewPadNoPropOnce(Object contentView) {
+        if (contentView == null) return false;
+        Object data = ReflectUtil.getField(contentView, "currentIslandData");
+        return isPadNoPropOnce(data);
+    }
+
+    static int getStatusBarDatePosX(Context ctx) {
+        int x = statusBarDatePosX;
+        if (x > 0) return x;
+        if (ctx != null) {
+            int fallback = ReflectUtil.dp(ctx, 76f);
+            return ReflectUtil.isRtl(ctx) ? (ReflectUtil.getScreenWidth(ctx) - fallback) : fallback;
+        }
+        return 200;
+    }
+
+    static int getStatusBarDateMarginTop() {
+        return statusBarDateMarginTop;
+    }
+
+    static View getPadClockView() {
+        return padClockViewRef.get();
+    }
+
+    static void setPadExpandedWidth(int widthPx) {
+        if (widthPx > 0) {
+            padExpandedWidth = widthPx;
+        }
+    }
+
+    static int getPadExpandedWidth(Context ctx) {
+        int w = padExpandedWidth;
+        if (w > 0) return w;
+        if (ctx != null) {
+            // Fallback to A16 sw600dp formula: notification_panel_width (504dp) - 2 * 14dp = 476dp
+            int screenW = ReflectUtil.getScreenWidth(ctx);
+            int fallback = ReflectUtil.dp(ctx, 476.0f);
+            return screenW > 0 ? Math.min(fallback, screenW - ReflectUtil.dp(ctx, 32.0f)) : fallback;
+        }
+        return 1190;
+    }
+
+    static void registerWindowViewController(Object controller) {
+        if (controller != null) {
+            windowViewControllerRef = new WeakReference<>(controller);
+        }
+    }
+
+    static boolean isAnyPanelSwipeHidden() {
+        return notifSwipeHidden || ccSwipeHidden;
+    }
+
+    static boolean isDispatchingShade() {
+        return Boolean.TRUE.equals(DISPATCHING_SHADE.get());
+    }
+
+    static void recordSysUiNotifAppearance(boolean value) {
+        lastSysUiNotifAppearance = value;
+    }
+
+    static void recordDispatchedPanelHidden(boolean value) {
+        lastDispatchedPanelHidden = value;
+    }
+
+    static void onNotifExpandHeightChanged(boolean swiped) {
+        if (notifSwipeHidden == swiped) return;
+        notifSwipeHidden = swiped;
+        dispatchPanelHideState();
+    }
+
+    static void onControlCenterExpandHeightChanged(boolean swiped) {
+        if (ccSwipeHidden == swiped) return;
+        ccSwipeHidden = swiped;
+        dispatchPanelHideState();
+    }
+
+    private static void dispatchPanelHideState() {
+        final boolean target = notifSwipeHidden || ccSwipeHidden || lastSysUiNotifAppearance;
+        if (target == lastDispatchedPanelHidden) return;
+        lastDispatchedPanelHidden = target;
+        final Object ctrl = windowViewControllerRef.get();
+        if (ctrl == null) return;
+        Object viewObj = ReflectUtil.invoke(ctrl, "getView");
+        Runnable task = () -> {
+            DISPATCHING_SHADE.set(Boolean.TRUE);
+            try {
+                java.lang.reflect.Method m = ReflectUtil.findMethodInHierarchy(
+                        ctrl.getClass(), "notificationAppearance", boolean.class);
+                if (m != null) {
+                    m.invoke(ctrl, target);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                DISPATCHING_SHADE.set(Boolean.FALSE);
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+        } else if (viewObj instanceof View) {
+            ((View) viewObj).post(task);
+        } else {
+            task.run();
+        }
+    }
+
+    static void reapplyPadStretch() {
+        Object stretch = stretchAnimRef.get();
+        if (stretch != null) {
+            applyPadStretch(stretch, isLeftPadIslandActive(), false);
+        }
+    }
+
+    static boolean isLeftPadIslandActive() {
+        return leftPadIslandShowing && activePadIslandWidth > 0;
+    }
+
+    static int getActivePadIslandWidth() {
+        return activePadIslandWidth;
+    }
+
+    static void registerStatusBarViews(View padClockView, Object stretchAnim) {
+        if (padClockView != null) {
+            padClockViewRef = new WeakReference<>(padClockView);
+        }
+        if (stretchAnim != null) {
+            stretchAnimRef = new WeakReference<>(stretchAnim);
+        }
+    }
+
+    static void clearStatusBarViews() {
+        cancelPadClockAnimator(padClockViewRef.get());
+        padClockViewRef = new WeakReference<>(null);
+        stretchAnimRef = new WeakReference<>(null);
+        lastAppliedPadStretchShowing = false;
+        lastAppliedNotifTx = Float.NaN;
+        padClockHideProgress = 0f;
+    }
+
+    static boolean isPadClockAnimatingHide() {
+        return padClockBlurAnimator != null && padClockAnimatingToHide;
+    }
+
+    static void forceHidePadClockImmediate(View padClock) {
+        if (padClock == null) return;
+        if (isPadClockAnimatingHide()) return; // let our own blur-out animation finish!
+        cancelPadClockAnimator(padClock);
+        padClock.animate().cancel();
+        padClockHideProgress = 1f;
+        padClock.setAlpha(0f);
+        padClock.setScaleX(PAD_CLOCK_MIN_SCALE);
+        padClock.setScaleY(PAD_CLOCK_MIN_SCALE);
+        applyViewRenderBlur(padClock, 0f);
+    }
+
+    private static void cancelPadClockAnimator(View padClock) {
+        if (padClockBlurAnimator != null) {
+            padClockBlurAnimator.cancel();
+            padClockBlurAnimator = null;
+        }
+        if (padClock != null) {
+            padClock.animate().cancel();
+        }
+    }
+
+    /**
+     * Hardware-accelerated Gaussian blur on mPadClockView via Android 12+ RenderEffect
+     * (DECAL tile mode feathers edges smoothly without hard clamp boxes).
+     */
+    private static void applyViewRenderBlur(View view, float radiusPx) {
+        if (view == null) return;
+        try {
+            if (radiusPx > 0.25f) {
+                view.setRenderEffect(RenderEffect.createBlurEffect(
+                        radiusPx, radiusPx, Shader.TileMode.DECAL));
+            } else {
+                view.setRenderEffect(null);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void updateStatusBarDatePosition(int datePosX, int dateMarginTop, int clockWidth) {
+        boolean changed = (statusBarDatePosX != datePosX)
+                || (statusBarDateMarginTop != dateMarginTop)
+                || (padClockWidth != clockWidth);
+        statusBarDatePosX = datePosX;
+        statusBarDateMarginTop = dateMarginTop;
+        padClockWidth = clockWidth;
+        if (!changed) return;
+
+        refreshTrackedContentViews();
+        Object stretch = stretchAnimRef.get();
+        if (stretch != null && isLeftPadIslandActive()) {
+            applyPadStretch(stretch, true, true);
+        }
+    }
+
+    static void onActiveBigIslandChanged(Object contentView) {
+        if (contentView == null) {
+            activeBigIslandViewRef = new WeakReference<>(null);
+            leftPadIslandShowing = false;
+            activePadIslandWidth = 0;
+        } else {
+            boolean isLeftPad = isContentViewPadNoPropOnce(contentView);
+            activeBigIslandViewRef = new WeakReference<>(contentView);
+            leftPadIslandShowing = isLeftPad;
+            if (isLeftPad) {
+                int w = ReflectUtil.getIntField(contentView, "bigIslandViewWidth", 0);
+                if (w > 0) {
+                    activePadIslandWidth = w;
+                }
+            } else {
+                activePadIslandWidth = 0;
+            }
+        }
+        Object stretch = stretchAnimRef.get();
+        if (stretch != null) {
+            applyPadStretch(stretch, isLeftPadIslandActive(), true);
+        }
+    }
+
+    static void onPadIslandWidthChanged(Object contentView, int widthPx) {
+        if (contentView == null || widthPx <= 0) return;
+        Object active = activeBigIslandViewRef.get();
+        if (active == contentView || (active == null && isContentViewPadNoPropOnce(contentView))) {
+            activePadIslandWidth = widthPx;
+            if (leftPadIslandShowing) {
+                Object stretch = stretchAnimRef.get();
+                if (stretch != null) {
+                    applyPadStretch(stretch, true, true);
+                }
+            }
+        }
+    }
+
+    /**
+     * Applies HyperOS 3.3 Pad status bar stretch behavior on IslandStretchAnimation:
+     *  - leftContainer / rightContainer / privacyArea stay at translationX = 0
+     *  - padClockView (date) fades & scales out when left Pad island shows, restores when hidden
+     *  - notificationView shifts horizontally by (bigIslandWidth - padClockWidth)
+     */
+    static void applyPadStretch(Object stretchAnim, boolean showing, boolean animate) {
+        if (stretchAnim == null) return;
+        stretchAnimRef = new WeakReference<>(stretchAnim);
+
+        View leftContainer = (View) ReflectUtil.getField(stretchAnim, "leftContainer");
+        View rightContainer = (View) ReflectUtil.getField(stretchAnim, "rightContainer");
+        View privacyArea = (View) ReflectUtil.getField(stretchAnim, "privacyArea");
+        View notificationView = (View) ReflectUtil.getField(stretchAnim, "notificationView");
+        View padClockView = padClockViewRef.get();
+
+        if (leftContainer != null) leftContainer.setTranslationX(0f);
+        if (rightContainer != null) rightContainer.setTranslationX(0f);
+        if (privacyArea != null) privacyArea.setTranslationX(0f);
+
+        boolean effectiveShow = showing && isLeftPadIslandActive();
+        int islandW = activePadIslandWidth;
+        int dateW = padClockWidth;
+        if (dateW == 0 && padClockView != null) {
+            dateW = padClockView.getWidth();
+        }
+
+        float targetNotifTx = 0f;
+        if (effectiveShow && islandW > 0) {
+            Context ctx = notificationView != null ? notificationView.getContext()
+                    : (padClockView != null ? padClockView.getContext() : null);
+            int extraGap = (dateW == 0 && ctx != null) ? ReflectUtil.dp(ctx, 6f) : 0;
+            targetNotifTx = (islandW - dateW) + extraGap;
+            if (ctx != null && ReflectUtil.isRtl(ctx)) {
+                targetNotifTx = -targetNotifTx;
+            }
+        }
+
+        if (padClockView != null) {
+            boolean stateChanged = (effectiveShow != lastAppliedPadStretchShowing);
+            boolean alreadyAnimatingSameTarget = (padClockBlurAnimator != null && padClockAnimatingToHide == effectiveShow);
+            boolean leakedVisible = effectiveShow && !alreadyAnimatingSameTarget && padClockView.getAlpha() > 0.01f;
+            boolean stuckHidden = !effectiveShow && !alreadyAnimatingSameTarget && padClockView.getAlpha() < 0.99f;
+            if (alreadyAnimatingSameTarget) {
+                // Keep the running blur + scale + fade animation uninterrupted!
+            } else if (!animate && !stateChanged) {
+                if (leakedVisible || stuckHidden) {
+                    cancelPadClockAnimator(padClockView);
+                    padClockHideProgress = effectiveShow ? 1f : 0f;
+                    padClockView.setAlpha(effectiveShow ? 0f : 1f);
+                    padClockView.setScaleX(effectiveShow ? PAD_CLOCK_MIN_SCALE : 1f);
+                    padClockView.setScaleY(effectiveShow ? PAD_CLOCK_MIN_SCALE : 1f);
+                    applyViewRenderBlur(padClockView, 0f);
+                }
+            } else if (stateChanged || leakedVisible || stuckHidden) {
+                long dur = (leakedVisible && !stateChanged)
+                        ? 200L
+                        : (effectiveShow ? PAD_CLOCK_HIDE_DURATION_MS : PAD_CLOCK_SHOW_DURATION_MS);
+                animatePadClockBlur(padClockView, effectiveShow, dur);
+            }
+        }
+
+        if (notificationView != null) {
+            boolean txChanged = Float.isNaN(lastAppliedNotifTx)
+                    || Math.abs(targetNotifTx - lastAppliedNotifTx) > 0.5f;
+            if (!animate) {
+                notificationView.animate().cancel();
+                notificationView.setTranslationX(targetNotifTx);
+            } else if (txChanged) {
+                notificationView.animate().cancel();
+                notificationView.animate()
+                        .translationX(targetNotifTx)
+                        .setDuration(280L)
+                        .setInterpolator(DECEL)
+                        .start();
+            }
+        }
+
+        lastAppliedPadStretchShowing = effectiveShow;
+        lastAppliedNotifTx = targetNotifTx;
+    }
+
+    /**
+     * Depth blur + center-zoom fade on mPadClockView:
+     *  - Hide ("向中心陷入"): scale (1.0 -> 0.55) and blur (0 -> 30px) lead ahead of alpha fade
+     *    so the date visibly pulls inward into a soft frosted center before vanishing.
+     *  - Show ("从中心吐出"): emerges from center (0.55 -> 1.0 with subtle 1.035x spring pop)
+     *    while de-blurring (30px -> 0) and fading in.
+     */
+    private static void animatePadClockBlur(View padClockView, boolean hide, long durationMs) {
+        final float startT = padClockBlurAnimator != null
+                ? padClockHideProgress
+                : Math.max(0f, Math.min(1f, 1.0f - padClockView.getAlpha()));
+        final float targetT = hide ? 1.0f : 0.0f;
+
+        cancelPadClockAnimator(padClockView);
+
+        if (padClockView.getWidth() > 0 && padClockView.getHeight() > 0) {
+            int contentW = padClockView.getWidth() - padClockView.getPaddingLeft() - padClockView.getPaddingRight();
+            int contentH = padClockView.getHeight() - padClockView.getPaddingTop() - padClockView.getPaddingBottom();
+            padClockView.setPivotX(padClockView.getPaddingLeft() + Math.max(0, contentW) * 0.5f);
+            padClockView.setPivotY(padClockView.getPaddingTop() + Math.max(0, contentH) * 0.5f);
+        }
+        if (padClockView.getParent() instanceof ViewGroup) {
+            ((ViewGroup) padClockView.getParent()).setClipChildren(false);
+        }
+
+        if (Math.abs(targetT - startT) < 0.005f) {
+            padClockHideProgress = targetT;
+            padClockView.setAlpha(1.0f - targetT);
+            float restScale = 1.0f - (1.0f - PAD_CLOCK_MIN_SCALE) * targetT;
+            padClockView.setScaleX(restScale);
+            padClockView.setScaleY(restScale);
+            applyViewRenderBlur(padClockView, 0f);
+            return;
+        }
+
+        padClockAnimatingToHide = hide;
+        final float scaleDelta = 1.0f - PAD_CLOCK_MIN_SCALE;
+        ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+        anim.setDuration(durationMs);
+        anim.setInterpolator(hide ? PAD_CLOCK_HIDE_CURVE : PAD_CLOCK_SHOW_CURVE);
+        anim.addUpdateListener(va -> {
+            float u = (Float) va.getAnimatedValue();
+            float rawT = startT + (targetT - startT) * u; // may dip slightly < 0 on show overshoot
+            float t = Math.max(0f, Math.min(1f, rawT));
+            padClockHideProgress = t;
+
+            // Scale follows rawT so show gets a subtle ~1.03x pop before settling to 1.0;
+            // during hide, scale leads slightly (t^0.78) while alpha lags slightly (t^1.18)
+            // so the inward pull toward center is clearly visible before text disappears.
+            float scale;
+            float alpha;
+            if (hide) {
+                float scaleT = t <= 0f ? 0f : (float) Math.pow(t, 0.78);
+                scale = 1.0f - scaleDelta * scaleT;
+                float alphaT = t <= 0f ? 0f : (float) Math.pow(t, 1.18);
+                alpha = 1.0f - alphaT;
+            } else {
+                // On show: alpha rises slightly earlier so the text is visible while expanding from 0.55 -> 1.0
+                scale = 1.0f - scaleDelta * rawT;
+                float alphaT = t <= 0f ? 0f : (float) Math.pow(t, 1.15);
+                alpha = 1.0f - alphaT;
+            }
+            padClockView.setAlpha(Math.max(0f, Math.min(1f, alpha)));
+            padClockView.setScaleX(scale);
+            padClockView.setScaleY(scale);
+
+            float blurT = t <= 0f ? 0f : (float) Math.pow(t, 0.65);
+            applyViewRenderBlur(padClockView, PAD_CLOCK_MAX_BLUR_PX * blurT);
+        });
+        anim.addListener(new AnimatorListenerAdapter() {
+            private boolean cancelled = false;
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                cancelled = true;
+            }
+
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (padClockBlurAnimator == animation) {
+                    padClockBlurAnimator = null;
+                }
+                if (!cancelled) {
+                    padClockView.setAlpha(1.0f - targetT);
+                    float restScale = 1.0f - scaleDelta * targetT;
+                    padClockView.setScaleX(restScale);
+                    padClockView.setScaleY(restScale);
+                    // Release blur render-layer at rest (both fully hidden & fully visible)
+                    applyViewRenderBlur(padClockView, 0f);
+                }
+            }
+        });
+        padClockBlurAnimator = anim;
+        anim.start();
+    }
+
+    static synchronized void refreshTrackedContentViews() {
+        Iterator<Object> it = TRACKED_CONTENT_VIEWS.iterator();
+        while (it.hasNext()) {
+            Object v = it.next();
+            if (!(v instanceof View)) continue;
+            if (!isContentViewPadNoPropOnce(v)) continue;
+            PadViewState st = VIEW_STATES.get(v);
+            if (st == null || st.padIslandWidth <= 0) continue;
+
+            View view = (View) v;
+            Context ctx = view.getContext();
+            int screenW = ReflectUtil.getScreenWidth(ctx);
+            int bigIslandX = ReflectUtil.getIntField(v, "bigIslandX", 0);
+            if (screenW > 0) {
+                int expectedBigX = (screenW - st.padIslandWidth) / 2;
+                if (expectedBigX != bigIslandX) {
+                    bigIslandX = expectedBigX;
+                    ReflectUtil.setField(v, "bigIslandX", expectedBigX);
+                    ReflectUtil.setField(v, "bigIslandXHasSmallIsland", expectedBigX);
+                }
+            }
+            int dateX = getStatusBarDatePosX(ctx);
+            int targetLeft = ReflectUtil.isRtl(ctx) ? (dateX - st.padIslandWidth) : dateX;
+            int newTransX = targetLeft - bigIslandX;
+            if (newTransX != st.padTransX) {
+                st.padTransX = newTransX;
+                Object state = ReflectUtil.getField(v, "state");
+                boolean isBigState = state != null && "BigIsland".equals(state.getClass().getSimpleName());
+                if (isBigState) {
+                    view.post(() -> {
+                        // Sync BOTH the animation delegate's clip box (containerClipStart/End)
+                        // AND bigIslandView.translationX atomically so minute-tick clock width changes
+                        // (e.g. 9:19 -> 9:20) never cause the pill content to drift inside a stale clip rect!
+                        Object delegate = ReflectUtil.getField(v, "animatorDelegate");
+                        boolean updatedViaDelegate = false;
+                        if (delegate != null) {
+                            try {
+                                java.lang.reflect.Method changedAnim = ReflectUtil.findMethodInHierarchy(
+                                        delegate.getClass(), "bigIslandChangedAnimation", v.getClass());
+                                if (changedAnim != null) {
+                                    changedAnim.invoke(delegate, v);
+                                    updatedViaDelegate = true;
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (!updatedViaDelegate) {
+                            ReflectUtil.invoke(v, "updateBigIslandLayout");
+                        }
+                        Object coordinator = ReflectUtil.getField(v, "dynamicIslandEventCoordinator");
+                        if (coordinator != null) {
+                            ReflectUtil.invoke(coordinator, "updateTouchRegion");
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
