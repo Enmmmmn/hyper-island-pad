@@ -1,0 +1,111 @@
+# HyperIslandPad+ 逆向分析与 Hook 机制说明
+
+本文档沉淀 `hyper-island-pad` 在移植 HyperOS 3.3（A16，`OS3.0.304.0.WNXCNXM`）平板超级岛体验到 HyperOS 3.0（A15，`OS3.0.7.0.VMZCNXM`）过程中确认的**架构差异、关键数值、Hook 符号清单与实机踩坑根因**，供后续维护、适配新版本系统更新或扩展功能时直接查阅。
+
+- 离线基线二进制与预提取资源（`MiuiSystemUI.apk` 等 ROM 提取产物）**未随本仓库分发**，需自行从对应版本 ROM 解包获取；本文所有类名、资源名与数值均来自对公开 ROM 的静态分析。
+
+---
+
+## 一、A15 vs A16 核心架构差异
+
+1. **特性开关**：
+   - A15 `DynamicFeatureConfig` 对 `feature.island.debug` 取默认 `!MiuiConfigs.IS_PAD`（平板默认关闭）。
+   - A16 默认为 `true`。模块拦截 `android.os.SystemProperties.getBoolean("feature.island.debug", def)` 恒返回 `true`，并兜底反射设置 `DynamicFeatureConfig.FEATURE_DYNAMIC_ISLAND = true`。
+
+2. **Pad 专属分支与布局同构性**：
+   - A16 `MIUISystemUIPlugin` 新增 37 个 `Pad*` 类与 27 个 `*_pad.xml` 布局（A15 为 0），核心入口为 `DynamicIslandUtils.isDynamicIslandPadNoPropOnce()`（`IS_TABLET && DynamicIslandData.properties != 0`）、`PadIslandModuleViewLayoutResources`、`DynamicIslandContentViewPadHelper`、`DynamicIslandSizeRepository$PadContentViewDimensions`、`PadDynamicIslandAnimationDelegateHelper`。
+   - **同构性**：A16 的 `*_pad.xml` 布局与手机模板 view ID 相同，差异主要集中在 `area_left`/`area_right` 不再 `layout_weight=1` 均分、中间不再留手机居中挖孔间距，以及字号/图标/内边距缩放。本模块选择**不注入额外 XML/DataBinding 类**，直接在 `IslandTemplateBuilder` 与 `IslandModuleViewHolderAdapter.createModuleViewHolder` 原地调整手机模板。
+
+3. **A16 新增但不移植的能力**：
+   - Android 16 `promoted` / Live Updates API、`SubScreenCoordinator`、`DynamicIslandLifetimeController`、多岛并排与小窗联动工作台新特性。
+
+---
+
+## 二、3.3 平板规格与关键数值（来源：`OS3.0.304.0.WNXCNXM`）
+
+| 项 | 数值 / 公式 | 备注 |
+|---|---|---|
+| 常驻岛高度 (`island_height_pad`) | `28dp` | A15 原手机值 `34dp` |
+| 常驻岛宽范围 (`big_island_min/max_width_pad`) | `74dp` – `180dp`，压缩档 `87dp` | `DynamicIslandContentViewPadHelper` 三段宽度公式 |
+| 中间间距 (`big_island_fixed_margin_width_pad`) | `6dp` | 替代手机居中挖孔区 `area_cutout`；若左右内容总宽不足 `74dp`，用 `area_cutout` 补齐最小宽度 |
+| 标题与图标尺寸 | 标题高 `16dp` / 字号 `12dp`；图标 `16/18/26dp` | 去掉手机模板右侧渐隐遮罩，改水平渐隐 |
+| 停靠位置 | 常驻岛（`properties != 0`）紧贴左上角时钟 `mClockView` 右侧；临时岛（`properties == 0`）保持居中 | 临时岛竖屏位于状态栏下方 `8dp` |
+| 展开卡片宽 / 音乐展开卡宽 | `notification_panel_width - 2 * notification_side_paddings`（`pipa` 实测 `504 - 28 = 476dp`） | 同步覆盖 `measureExpandedViewHeight`、`updateExpandedView`、`updateExpandedSize` 与 `PlayerIslandConstraintLayout.onMeasure` |
+| 横屏展开顶边距 (`expandedViewY`) | `7.27dp + 2dp = 9.27dp` | 必须先写入状态栏基准 `islandWindowHeight` 再覆写横屏 `expandedViewY` |
+| 材质与阴影 | 开启高级材质走 `50dp` 实时背景模糊 + 混色；关闭时回退 `#A82E2E2E`；胶囊无投影，展开态用 `10dp/30dp` | `PadLayoutScaler` 按 `MiBlurCompat` 状态切换 |
+| 交互限制 | 禁用小岛（双岛）、禁用滑动、禁用大岛长按 | `hasSmallIsland() -> false`，`SmallIslandStateHandler` 透传并在 `BigIslandStateHandler.handleFillInState` 出队 |
+
+---
+
+## 三、实机调试确认的关键坑点与根因（`pipa` / `OS3.0.7.0.VMZCNXM`）
+
+以下问题均已在当前模块代码中修复，后续改动画/布局时需注意避免回退：
+
+1. **计时等动态更新引发左侧错位（左偏出界）**：
+   - 秒跳更新会生成新的 `DynamicIslandData` 实例，若按对象引用缓存 `PadViewState` 会失配并回落到手机 `46px` 挖孔宽。必须按 `data.getKey()` 匹配，并在 `updateCutoutWidth` 中直接同步 `area_cutout` 宽度与 `requestLayout()`。
+2. **状态栏日期动画与防闪烁**：
+   - A15 的 `MiuiClock` 调用 `View.setMiSelfBlurType` 会报 `radisu is -1`，需改用 A15 状态栏原生的 `RenderEffect.createBlurEffect(..., Shader.TileMode.DECAL)`；同时放开父容器 `clipChildren=false`。
+   - `IslandStretchAnimation.onIslandStatusChanged` / `setTranslationX` 会在动画启动数毫秒后以 `animate=false` 连续回调，且收起通知栏时 `MiuiCollapsedStatusBarFragment.showClock` / `startAnimation` / `animateShow` 会把 `mPadClockView` 拍回 `alpha=1`。需屏蔽同向 `animate=false` 打断并锁定日期隐藏态。
+   - 当前日期动画参数（[PadIslandBridge.java](../src/com/hyper/island/pad/PadIslandBridge.java)）：隐藏 `420ms`（缩放 `1.0→0.55` 领先 `t^0.78`、模糊 `0→30px` `t^0.65`、透明度 `t^1.18`）；显示 `460ms`（`PathInterpolator(0.22, 0.0, 0.18, 1.08)` 带微回弹 `0.55→~1.03→1.0`）。
+3. **每分钟“疑似防烧屏漂移”实为时钟数字宽度跳变**：
+   - `AvoidScreenBurnInHelper` 已被禁用（A15 该类缺失 `IS_TABLET` 判断）；分钟跳变（如 `9:19 → 9:20`）改变 `mClockView` 宽度导致 `datePosX` 变化，仅改 `translationX` 会让内容在旧裁剪框内错位。必须调用 `animatorDelegate.bigIslandChangedAnimation(view)` 同步刷新裁剪框与位置。
+4. **状态栏右侧收缩与通知图标裁剪**：
+   - A15 缺少 `!IS_PAD` 守卫，需屏蔽 `MiuiBatteryMeterView.updateIslandShowing*`、`MiuiStatusIconContainer.getIslandShowing()` 恒返 `false`、`StatusBarIslandControllerImpl.getTranslationX()` 恒返 `0`；同时拦截 `IslandMonitor$RealContainerIslandMonitor.updateContainerSize` 防止通知图标被左侧岛误裁成 `0` 宽。
+5. **下拉通知中心 / 控制中心隐藏时机**：
+   - A15 `action_notification_panel_expanded` 仅在展开完成触发，需同时 Hook SystemUI `NotificationPanelExpandController.notifyExpandHeightChanged` 与插件 `ControlCenterExpandController.notifyExpandHeightChanged` / `notifyAppearanceChanged`，下拉超过 `5%`（`expandHeight > expandThresh / 20`）即隐藏岛。
+6. **横屏展开中途底部黑条与横屏窗口裁剪**：
+   - 若先覆写横屏 `expandedViewY` 再写 `islandWindowHeight`，窗口高度会缩成 `~22px` 裁掉胶囊下半截。必须对齐 A16 `calculateBigIslandY` 顺序先写基准高度，并在 `onConfigChanged` 刷新窗口高度与触摸区。
+   - A15 `DynamicIslandAnimationDelegate.expandedScheduleUpdate()` 每帧调用 `DynamicIslandContentView.updateExpandViewBlur(int)`（用 `RenderNode.setPosition` 裁底边），横屏贴顶时会在展开中途裁出底部实心黑条（A16 已移除该调用），需在插件侧直接禁用 `updateExpandViewBlur(int)`。
+7. **动画曲线、Folme 竞争与双岛覆盖感**：
+   - `doBigIslandAnim` 会额外启动 `300ms cubicOut` 的 `Folme(TRANSLATION_X)` 与 `bigIslandScheduleUpdate` 互抢位置，需对平板常驻岛屏蔽。
+   - `getAreaLeftCollapseTransX` / `getAreaRightCollapseTransX` 归零以消除手机挖孔居中滑开动画；`getCutoutAnimState` 置 `BIG_ISLAND_SCALE = 0.8f`；`getExpandedAnimState` 改按高度比缩放。
+   - 双岛切换时检测 `bigIslandStateHandler.getCurrent()` 已变为新岛，则旧岛在 `z=0` 走 `SHOW_EASE = spring(0.95, 0.35)` 下沉，新岛收起置顶 `z=3` + `bringToFront()`；首次出现保留 `100ms` 延迟给日期模糊留窗。
+8. **右侧 Lottie 动效（如音乐波形）**：
+   - A15 `CommonUtils.NOT_SUPPORT_LOTTIE` 包含 `|| Build.IS_TABLET`（A16 已移除），插件加载时置为 `false` 即可恢复循环动效。
+
+---
+
+## 四、Hook 目标类与方法清单（核对基线：`OS3.0.7.0.VMZCNXM`）
+
+### 1. SystemUI 侧（[SystemUiHooks.java](../src/com/hyper/island/pad/SystemUiHooks.java)）
+
+| 类名 | Hook 方法 / 作用 |
+|---|---|
+| `android.os.SystemProperties` | `getBoolean`（`feature.island.debug` 恒返回 `true`） |
+| `com.android.systemui.statusbar.notification.DynamicFeatureConfig` | 兜底反射置位 `FEATURE_DYNAMIC_ISLAND = true` |
+| `com.android.systemui.statusbar.phone.MiuiCollapsedStatusBarFragment` | `onViewCreated`、`onDestroyView`、`startAnimation`、`animateShow`、`showClock` |
+| `com.android.systemui.statusbar.phone.IslandStretchAnimation` | `onIslandStatusChanged`、`setTranslationX` |
+| `com.android.systemui.statusbar.IslandMonitor$RealContainerIslandMonitor` | `updateContainerSize` |
+| `com.android.systemui.statusbar.notification.DynamicIslandPluginController` | `onPluginLoaded`（注入 `MIUISystemUIPlugin` ClassLoader 与 Resources） |
+| `com.android.systemui.shade.NotificationPanelExpandController` | `notifyExpandHeightChanged` |
+| `com.android.systemui.statusbar.notification.mediaisland.PlayerIslandConstraintLayout` | `onAttachedToWindow`、`onMeasure` |
+| `com.android.systemui.statusbar.StatusBarIslandControllerImpl` | `getTranslationX`、`refreshTranslation` |
+| `com.android.systemui.statusbar.views.MiuiBatteryMeterView` | `updateIslandShowing*`（3 参数方法） |
+| `com.android.systemui.statusbar.views.MiuiStatusIconContainer` | `getIslandShowing` |
+
+### 2. MIUISystemUIPlugin 侧（[PluginHooks.java](../src/com/hyper/island/pad/PluginHooks.java)）
+
+| 类名 | Hook 方法 / 字段 |
+|---|---|
+| `miui.systemui.util.CommonUtils` | 静态字段 `NOT_SUPPORT_LOTTIE = false` |
+| `miui.systemui.dynamicisland.template.IslandTemplateBuilder` & `IslandTemplateFactory` | `updateCutoutWidth` |
+| `miui.systemui.dynamicisland.module.IslandModuleViewHolderAdapter` | `createModuleViewHolder` |
+| `miui.systemui.dynamicisland.window.content.DynamicIslandBaseContentView` | `calculateBigIslandWidth`、`calculateBigIslandY`、`getCurrentBigIslandX`、`doBigIslandAnim`、`hasSmallIsland`、`updateExpandedSize`、`updateMedianLuma`、`updateShadow`、`updateDarkLightMode` |
+| `miui.systemui.dynamicisland.window.content.DynamicIslandContentView` | `updateExpandedView`、`updateExpandViewBlur` |
+| `miui.systemui.dynamicisland.window.DynamicIslandWindowView` | `measureExpandedViewHeight`、`onIslandTempHide` |
+| `miui.systemui.dynamicisland.window.DynamicIslandWindowViewController` | `notificationAppearance`、`handleDynamicIsland`、`onConfigChanged` |
+| `miui.systemui.controlcenter.windowview.ControlCenterExpandController` | `notifyExpandHeightChanged`、`notifyAppearanceChanged` |
+| `miui.systemui.dynamicisland.anim.DynamicIslandAnimationDelegate` | `bigIslandScheduleUpdate`、`expandedScheduleUpdate`、`getCutoutAnimState`、`getExpandedAnimState`、`getCutoutLeft`、`getCutoutWidth`、`getCutoutTop`、`getCutoutHeight`、`getAreaLeftCollapseTransX`、`getAreaRightCollapseTransX`、`bigIslandToTempHiddenAnimation`、`expandedToTempHiddenAnimation`、`bigIslandToDeletedAnimation`、`bigIslandToHiddenAnimation`、`initToBigIslandAnimation`、`tempHiddenToBigIslandAnimation`、`bigIslandToExpandedAnimation`、`expandedToBigIslandAnimation` |
+| `miuix.animation.FolmeEase` / `miuix.animation.controller.AnimState` / `miuix.animation.base.AnimConfig` / `miui.systemui.animation.FolmeKt` | `spring`、`add`、`setEase`、`setSpecial`、`getFolme`（动画曲线覆盖） |
+| `miui.systemui.dynamicisland.display.AvoidScreenBurnInHelper` | `start`、`updateViewForAvoidingScreenBurnIn`、`updateTranslationX`、`updateTranslationY`、`fadeBackground` |
+| `miui.systemui.dynamicisland.event.handler.SmallIslandStateHandler` | `handleReplacedState`、`handleFillInState` |
+| `miui.systemui.dynamicisland.event.handler.BigIslandStateHandler` | `setCurrent`、`handleFillInState` |
+| `miui.systemui.dynamicisland.window.DynamicIslandWindowState` | `canSwipe`、`isAdaptDesktopAnimation` |
+| `miui.systemui.dynamicisland.touch.domain.interactor.DynamicIslandTouchInteractor` | `performLongClick` |
+
+---
+
+## 五、LSPosed 打包与系统升级复查要点
+
+1. **Modern Xposed API 102 描述字段**：LSPosed 仅读取 `<application android:description="@string/xposed_description">`，不再读取旧式 `xposeddescription` meta-data（`AndroidManifest.xml` 中两者均已保留指向同一字符串）。
+2. **宿主系统升级后复查**：如平板升级 `OS3.0.x`，从设备提取新的 `/system_ext/priv-app/MiuiSystemUI/MiuiSystemUI.apk` 与 `/product/app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk`，对照上表核对方法签名与字段名，或直接查看 `logcat -s HyperIslandPad` 是否出现 `WARN`/`ERROR` 挂钩失败。
