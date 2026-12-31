@@ -1,9 +1,13 @@
 package com.hyper.island.pad;
 
+import android.app.PendingIntent;
 import android.content.Context;
+import android.content.Intent;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
+import android.os.Bundle;
+import android.service.notification.StatusBarNotification;
 import android.util.Log;
 import android.util.SparseArray;
 import android.view.Display;
@@ -16,7 +20,9 @@ import android.widget.LinearLayout;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 
@@ -85,6 +91,12 @@ final class PluginHooks {
             "miuix.animation.utils.EaseManager$EaseStyle";
     private static final String CLS_ISLAND_DATA =
             "com.android.systemui.plugins.miui.dynamicisland.DynamicIslandData";
+    private static final String CLS_ISLAND_UTILS =
+            "miui.systemui.dynamicisland.DynamicIslandUtils";
+    private static final String CLS_ISLAND_CONSTANTS =
+            "miui.systemui.dynamicisland.DynamicIslandConstants";
+    private static final String CLS_ANIM_UTILS =
+            "miui.systemui.dynamicisland.window.DynamicIslandAnimUtils";
     private static final String CLS_ISLAND_TIMER_INFO =
             "miui.systemui.dynamicisland.model.TimerInfo";
     private static final String CLS_FOCUS_TIMER_INFO =
@@ -552,6 +564,216 @@ final class PluginHooks {
         } catch (Throwable t) {
             module.log(Log.WARN, TAG, "hook updateShadow failed", t);
         }
+
+        // 10) canExpandedViewSlide(DynamicIslandContentView): unlock bottom mini-window drag bar
+        //     for media cards (extras has "miui.pending.intent" without "miui.sbn").
+        //     A15 hardcoded `if (pendingIntent != null) return false;`, whereas A15 SystemUI
+        //     DynamicIslandController.onDynamicPluginCallback("onDynamicPluginCallback_openFreeform")
+        //     already launches freeform via "miui.pending.intent". Mirror A16's media freeform checks.
+        try {
+            Class<?> contentViewCls = ReflectUtil.loadClass(pluginCl, CLS_CONTENT_VIEW);
+            Method canSlide = ReflectUtil.findDeclaredMethod(
+                    pluginCl, CLS_BASE_CONTENT, "canExpandedViewSlide", contentViewCls);
+            module.hook(canSlide).intercept(chain -> {
+                View self = (View) chain.getThisObject();
+                Object contentView = chain.getArg(0);
+                if (isMediaCardPendingIntentIsland(self, contentView)) {
+                    return canMediaExpandedViewSlide(pluginCl, self, contentView);
+                }
+                return chain.proceed();
+            });
+            module.log(Log.INFO, TAG, "hooked DynamicIslandBaseContentView.canExpandedViewSlide (media mini-window bar)");
+        } catch (Throwable t) {
+            module.log(Log.WARN, TAG, "hook canExpandedViewSlide failed", t);
+        }
+    }
+
+    private static boolean isMediaCardPendingIntentIsland(View self, Object contentView) {
+        if (self == null || contentView == null) return false;
+        Object realData = ReflectUtil.getField(contentView, "currentIslandData");
+        Bundle realExtras = realData != null ? (Bundle) ReflectUtil.invoke(realData, "getExtras") : null;
+        if (realExtras == null) return false;
+        PendingIntent pendingIntent = realExtras.getParcelable("miui.pending.intent", PendingIntent.class);
+        if (pendingIntent == null) return false;
+
+        Object selfData = ReflectUtil.getField(self, "currentIslandData");
+        Bundle selfExtras = selfData != null ? (Bundle) ReflectUtil.invoke(selfData, "getExtras") : realExtras;
+        StatusBarNotification sbn = selfExtras != null
+                ? selfExtras.getParcelable("miui.sbn", StatusBarNotification.class) : null;
+        return sbn == null;
+    }
+
+    private static boolean canMediaExpandedViewSlide(ClassLoader pluginCl, View self, Object contentView) {
+        try {
+            Object state = ReflectUtil.getField(contentView, "state");
+            if (!isExactExpandedState(state)) {
+                return false;
+            }
+            Object coord = ReflectUtil.getField(self, "dynamicIslandEventCoordinator");
+            if (coord != null && Boolean.TRUE.equals(ReflectUtil.invoke(coord, "getKeyguardShowing"))) {
+                return false;
+            }
+            Object ws = getCoordinatorWindowState(coord);
+            if (ws != null) {
+                Object ccFlow = ReflectUtil.invoke(ws, "getControlCenterExpanded");
+                if (ccFlow != null && Boolean.TRUE.equals(ReflectUtil.invoke(ccFlow, "getValue"))) {
+                    return false;
+                }
+                Object pinFlow = ReflectUtil.invoke(ws, "getScreenPinning");
+                if (pinFlow != null && Boolean.TRUE.equals(ReflectUtil.invoke(pinFlow, "getValue"))) {
+                    return false;
+                }
+            }
+
+            Object realData = ReflectUtil.getField(contentView, "currentIslandData");
+            Bundle realExtras = realData != null ? (Bundle) ReflectUtil.invoke(realData, "getExtras") : null;
+            if (realExtras == null) return false;
+
+            PendingIntent pendingIntent = realExtras.getParcelable("miui.pending.intent", PendingIntent.class);
+            if (pendingIntent == null || !pendingIntent.isActivity()) {
+                return false;
+            }
+
+            String pkg = realExtras.getString("miui.pkg.name");
+            Object selfData = ReflectUtil.getField(self, "currentIslandData");
+            Bundle selfExtras = selfData != null ? (Bundle) ReflectUtil.invoke(selfData, "getExtras") : null;
+            Bundle userExtras = selfExtras != null ? selfExtras : realExtras;
+            Integer userId = userExtras.containsKey("miui.user.id") ? userExtras.getInt("miui.user.id") : null;
+
+            Context ctx = self.getContext();
+            Object islandUtils = ReflectUtil.getStaticField(pluginCl, CLS_ISLAND_UTILS, "INSTANCE");
+            Object intentObj = ReflectUtil.invoke(pendingIntent, "getIntent");
+            if (intentObj instanceof Intent && islandUtils != null) {
+                Method isExist = ReflectUtil.findMethodInHierarchy(
+                        islandUtils.getClass(), "isIntentActivityExist",
+                        Context.class, Intent.class, String.class);
+                if (isExist != null) {
+                    Object resolved = isExist.invoke(islandUtils, ctx, intentObj, pkg);
+                    if (resolved instanceof String) {
+                        pkg = (String) resolved;
+                    }
+                }
+            }
+            if (pkg == null || pkg.isEmpty()) {
+                return false;
+            }
+
+            Object unsupported = ReflectUtil.getField(self, "unsupportedExpandedViewSlidePackages");
+            if (unsupported instanceof Collection && ((Collection<?>) unsupported).contains(pkg)) {
+                return false;
+            }
+
+            try {
+                Method isTiny = ReflectUtil.findDeclaredMethod(
+                        pluginCl, CLS_COMMON_UTILS, "isTinyScreen", Context.class);
+                if (Boolean.TRUE.equals(isTiny.invoke(null, ctx))) {
+                    return false;
+                }
+            } catch (Throwable ignored) {
+            }
+
+            if (coord != null) {
+                Object lastFullPkg = ReflectUtil.invoke(coord, "getLastFullScreenActivityPkg");
+                if (pkg.equals(lastFullPkg)) {
+                    return false;
+                }
+            }
+
+            Object animUtils = ReflectUtil.getStaticField(pluginCl, CLS_ANIM_UTILS, "INSTANCE");
+            if (animUtils != null && !Boolean.TRUE.equals(ReflectUtil.invoke(animUtils, "getSUPPORT_FREEFORM"))) {
+                return false;
+            }
+
+            // PIP check
+            if (coord != null) {
+                Object listener = ReflectUtil.invoke(coord, "getDynamicIslandViewChangedListener");
+                if (listener != null) {
+                    Object actionKey = ReflectUtil.getStaticField(pluginCl, CLS_ISLAND_CONSTANTS, "ACTION_KEY");
+                    Object actionPip = ReflectUtil.getStaticField(pluginCl, CLS_ISLAND_CONSTANTS, "ACTION_HAS_PIP_IN_SCREEN");
+                    Object extraPip = ReflectUtil.getStaticField(pluginCl, CLS_ISLAND_CONSTANTS, "EXTRA_PACKAGE_PIP_IN_SCREEN");
+                    if (actionKey instanceof String && actionPip instanceof String && extraPip instanceof String) {
+                        Bundle query = new Bundle();
+                        query.putString((String) actionKey, (String) actionPip);
+                        Method onChanged = ReflectUtil.findMethodInHierarchy(
+                                listener.getClass(), "onIslandViewChanged", Bundle.class);
+                        if (onChanged != null) {
+                            Object resObj = onChanged.invoke(listener, query);
+                            if (resObj instanceof Bundle && pkg.equals(((Bundle) resObj).getString((String) extraPip))) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (islandUtils != null) {
+                Method isSplit = ReflectUtil.findMethodInHierarchy(
+                        islandUtils.getClass(), "isSplitPkg", String.class, Context.class);
+                if (isSplit != null && Boolean.TRUE.equals(isSplit.invoke(islandUtils, pkg, ctx))) {
+                    return false;
+                }
+                Method isPin = ReflectUtil.findMethodInHierarchy(
+                        islandUtils.getClass(), "isPinMode", String.class, PendingIntent.class);
+                if (isPin != null && Boolean.TRUE.equals(isPin.invoke(islandUtils, pkg, pendingIntent))) {
+                    return false;
+                }
+            }
+
+            Method pkgSupport = ReflectUtil.findMethodInHierarchy(
+                    self.getClass(), "packageSupportFreeform", String.class);
+            if (pkgSupport != null) {
+                pkgSupport.invoke(self, pkg);
+            }
+            if (coord != null) {
+                Object mapObj = ReflectUtil.invoke(coord, "getPkgSupportFreeform");
+                if (!(mapObj instanceof Map) || !Boolean.TRUE.equals(((Map<?, ?>) mapObj).get(pkg))) {
+                    return false;
+                }
+                Method isBlackList = ReflectUtil.findMethodInHierarchy(
+                        coord.getClass(), "isDynamicIslandMiniWindowBlackList", String.class);
+                if (isBlackList != null && Boolean.TRUE.equals(isBlackList.invoke(coord, pkg))) {
+                    if (islandUtils != null) {
+                        Method actSupport = ReflectUtil.findMethodInHierarchy(
+                                islandUtils.getClass(), "activitySupportFreeform",
+                                Context.class, PendingIntent.class);
+                        if (actSupport != null
+                                && !Boolean.TRUE.equals(actSupport.invoke(islandUtils, ctx, pendingIntent))) {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            if (islandUtils != null) {
+                Method isInstalled = ReflectUtil.findMethodInHierarchy(
+                        islandUtils.getClass(), "isAppInstalledForUser",
+                        Context.class, String.class, Integer.class);
+                if (isInstalled != null
+                        && !Boolean.TRUE.equals(isInstalled.invoke(islandUtils, ctx, pkg, userId))) {
+                    return false;
+                }
+            }
+
+            if (coord != null && userId != null) {
+                Method isLocked = ReflectUtil.findMethodInHierarchy(
+                        coord.getClass(), "isInLockMode", String.class, int.class);
+                if (isLocked != null && Boolean.TRUE.equals(isLocked.invoke(coord, pkg, userId))) {
+                    return false;
+                }
+            }
+
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "canMediaExpandedViewSlide fallback: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private static Object getCoordinatorWindowState(Object coord) {
+        if (coord == null) return null;
+        Object wv = ReflectUtil.invoke(coord, "getWindowView");
+        Object ctrl = wv != null ? ReflectUtil.invoke(wv, "getWindowViewController") : null;
+        return ctrl != null ? ReflectUtil.invoke(ctrl, "getWindowState") : null;
     }
 
     private static void calculatePadBigIslandWidth(View self, View leftView, View rightView) {

@@ -85,6 +85,9 @@
      2. 全屏期间后台通知/媒体/计时刷新触发 `onStateChange` → `DynamicIslandEventCoordinator.updateWindowHeightAnimStart()`，在 `_state == 0 && current != null` 分支未校验 `isTempHidden`，会将叠加层窗口高度临时撑开至全屏高度，同时 A15 `bigIslandToTempHiddenAnimation` / `updateOrientationBigIslandToTempHiddenNoAnimation` 在 `onBegin` 将 `view`/`backgroundView` 置 `VISIBLE` 且结束后永不置 `INVISIBLE`（A16 `moveUpAnimation.onComplete` 已显式置 `View.INVISIBLE`）；
      3. `updateDarkLightMode` 在 `tempHidden` 态下仍会触发 `backgroundView.alphaAnimation(1.0f)`，且 `PadLayoutScaler.applyPadContainerBackground` 每次均无条件 `clearMiBackgroundBlendColorCompat` 后重建 50dp `MiBlur` 模糊层，在窗口短暂撑开时引发毛玻璃/胶囊闪烁。
    - 修复方式：`PadIslandBridge.refreshTrackedContentViews()` 增加 `isContentViewTempHidden` 守卫（仅更新 `padTransX` 留待退出全屏恢复）；Hook `DynamicIslandEventCoordinator.updateWindowHeightAnimStart` 在窗口已缩为 `0` 且常驻岛已处 `tempHidden`（非切换帧/非展开/非临时岛）时不再撑开窗口；Hook `DynamicIslandAnimationDelegate.containerScheduleUpdate`/`onComplete`/`setViewVisible` 对齐 A16 隐藏完成后置 `View.INVISIBLE`、静默更新抑制回 `VISIBLE`、恢复显示自动切回 `VISIBLE` 并在 `tempHiddenToBigIslandAnimation` 同步最新 `padTransX`；`updateDarkLightMode` 在隐藏态将 `z3` 置 `true` 且 `applyPadContainerBackground` 按容器缓存模式幂等化避免重复拆建 `MiBlur`。
+15. **媒体展开卡片解锁底部小窗下拉横条（`canExpandedViewSlide`）**：
+   - A15 `MiuiIslandMediaController.addDynamicIslandView` 构造的媒体岛 `DynamicIslandData.extras` 携带 `miui.pkg.name`、`miui.user.id`、`miui.pending.intent`（无 `miui.sbn`），且 A15 SystemUI `DynamicIslandController.onDynamicPluginCallback("onDynamicPluginCallback_openFreeform")` 与插件 `DynamicIslandContentFakeView.startEnterAndLaunchMiniWindow()` 已原生支持经 `miui.pending.intent` 拉起小窗；但 A15 `DynamicIslandBaseContentView.canExpandedViewSlide` 显式写死了 `if (pendingIntent != null) return false` 且要求 `sbn.notification.contentIntent != null`，直接隐藏了媒体卡片的 `miniBar`。
+   - 修复方式：Hook `DynamicIslandBaseContentView.canExpandedViewSlide`，对携带 `miui.pending.intent` 且无 `miui.sbn` 的媒体卡片对齐 A16 逻辑放行（保留锁屏、控制中心、应用锁、分屏、画中画、前台同包、小窗支持/黑名单与 `pendingIntent.isActivity()` 等完整校验，并在黑名单校验中正确传入 `pendingIntent`）。
 
 ---
 
@@ -115,7 +118,7 @@
 | `miui.systemui.dynamicisland.module.IslandModuleViewHolderAdapter` | `createModuleViewHolder` |
 | `miui.systemui.dynamicisland.module.IslandIconViewHolder` & `$Companion$lottieValueCallback` | `setLottieColor`、`getValue`（复用 SystemUI `libmonet.hct.Hct` 复刻 A16 `MiPalette` 取色与 60% 透明度） |
 | `miui.systemui.dynamicisland.model.TimerInfo` & `miui.systemui.notification.focus.model.TimerInfo` | `getTimerSystemCurrent`（缺省且 `timerWhen != null` 时以 `System.currentTimeMillis()` 兜底，兼容省略该字段的 HyperOS 4 计时岛） |
-| `miui.systemui.dynamicisland.window.content.DynamicIslandBaseContentView` | `calculateBigIslandWidth`、`calculateBigIslandY`、`getCurrentBigIslandX`、`doBigIslandAnim`、`hasSmallIsland`、`updateExpandedSize`、`updateMedianLuma`、`updateShadow`、`updateDarkLightMode` |
+| `miui.systemui.dynamicisland.window.content.DynamicIslandBaseContentView` | `calculateBigIslandWidth`、`calculateBigIslandY`、`getCurrentBigIslandX`、`doBigIslandAnim`、`hasSmallIsland`、`updateExpandedSize`、`updateMedianLuma`、`updateShadow`、`updateDarkLightMode`、`canExpandedViewSlide` |
 | `miui.systemui.dynamicisland.window.content.DynamicIslandContentView` | `updateExpandedView`、`updateExpandViewBlur` |
 | `miui.systemui.dynamicisland.window.DynamicIslandWindowView` | `measureExpandedViewHeight`、`onIslandTempHide` |
 | `miui.systemui.dynamicisland.window.DynamicIslandWindowViewController` | `notificationAppearance`、`handleDynamicIsland`、`onConfigChanged` |
