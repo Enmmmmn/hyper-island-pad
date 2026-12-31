@@ -31,6 +31,7 @@ final class PadIslandBridge {
         int padIslandWidth;
         int padHeight;
         boolean padNoPropOnce = true;
+        boolean expandedResizeAnimStarted;
     }
 
     private static final WeakHashMap<Object, PadViewState> VIEW_STATES = new WeakHashMap<>();

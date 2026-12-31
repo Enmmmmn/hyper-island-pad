@@ -388,7 +388,9 @@ final class PluginHooks {
         }
 
         // 6) updateExpandedSize(int, int, DynamicIslandData): uniform tablet expanded width
-        //    matching A16 notification_panel_width - 2 * notification_side_paddings (~476dp)
+        //    matching A16 notification_panel_width - 2 * notification_side_paddings (~476dp),
+        //    and resync miniBar vertical position when an expanded card changes height
+        //    (A15 omits A16's dispatchUpdateEvent -> updateMiniBarTranslation call).
         try {
             Class<?> dataCls = ReflectUtil.loadClass(pluginCl, CLS_ISLAND_DATA);
             Method updateExpSize = ReflectUtil.findDeclaredMethod(
@@ -397,13 +399,20 @@ final class PluginHooks {
             module.hook(updateExpSize).intercept(chain -> {
                 View self = (View) chain.getThisObject();
                 int padExpW = PadIslandBridge.getPadExpandedWidth(self.getContext());
+                Object ret;
                 if (padExpW > 0) {
                     ReflectUtil.setField(self, "expandedViewMaxWidth", padExpW);
                     Object[] args = chain.getArgs().toArray();
                     args[0] = padExpW;
-                    return chain.proceed(args);
+                    ret = chain.proceed(args);
+                } else {
+                    ret = chain.proceed();
                 }
-                return chain.proceed();
+                try {
+                    syncMiniBarAfterExpandedSizeUpdate(self);
+                } catch (Throwable ignored) {
+                }
+                return ret;
             });
             module.log(Log.INFO, TAG, "hooked DynamicIslandBaseContentView.updateExpandedSize");
         } catch (Throwable t) {
@@ -865,10 +874,46 @@ final class PluginHooks {
                     pluginCl, CLS_ANIM_DELEGATE, "expandedScheduleUpdate");
             module.hook(expUpdate).intercept(chain -> {
                 Object ret = chain.proceed();
-                syncViewTranslationToClipCenter(chain.getThisObject(), false);
+                Object delegate = chain.getThisObject();
+                syncViewTranslationToClipCenter(delegate, false);
+                syncExpandedMiniBarY(delegate);
                 return ret;
             });
-            module.log(Log.INFO, TAG, "hooked DynamicIslandAnimationDelegate scheduleUpdate");
+
+            Class<?> contentViewCls = ReflectUtil.loadClass(pluginCl, CLS_CONTENT_VIEW);
+            Method expChanged = ReflectUtil.findDeclaredMethod(
+                    pluginCl, CLS_ANIM_DELEGATE, "expandedChangedAnimation", contentViewCls);
+            module.hook(expChanged).intercept(chain -> {
+                Object delegate = chain.getThisObject();
+                Object view = chain.getArg(0);
+                if (view != null) {
+                    PadIslandBridge.PadViewState st = PadIslandBridge.getOrCreateState(view);
+                    st.expandedResizeAnimStarted = true;
+                }
+                Object ret = chain.proceed();
+                try {
+                    if (view != null) {
+                        int expH = ReflectUtil.getIntField(view, "expandedViewHeight", 0);
+                        if (expH > 0) {
+                            Object fakeView = ReflectUtil.getField(view, "fakeView");
+                            if (fakeView != null) {
+                                syncMiniBarVerticalPosition(fakeView, expH);
+                            }
+                            // If clipBottom is already at the target expanded height, Folme may not
+                            // tick expandedScheduleUpdate; snap miniBar directly to keep it aligned.
+                            float clipBottom = ReflectUtil.getFloatField(
+                                    delegate, "containerClipBottomProgress", 0f);
+                            int marginTop = ReflectUtil.getIntField(view, "islandViewMarginTop", 0);
+                            if (Math.abs((clipBottom - marginTop) - expH) < 1.0f) {
+                                syncMiniBarVerticalPosition(view, expH);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                return ret;
+            });
+            module.log(Log.INFO, TAG, "hooked DynamicIslandAnimationDelegate scheduleUpdate & expandedChangedAnimation");
         } catch (Throwable t) {
             module.log(Log.ERROR, TAG, "hook DynamicIslandAnimationDelegate scheduleUpdate failed", t);
         }
@@ -1282,6 +1327,104 @@ final class PluginHooks {
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    /**
+     * Dynamically tracks miniBar.translationY against containerClipBottomProgress during
+     * Expanded -> Expanded resize animations. A15 DynamicIslandAnimationController.onStateChange
+     * only calls updateExpandedViewMiniBar when entering/exiting Expanded (XOR), and A15
+     * DynamicIslandWindowView.updateDynamicIslandView omits A16's updateMiniBarTranslation call,
+     * leaving miniBar stuck at the old card bottom whenever an expanded card resizes.
+     */
+    private static void syncExpandedMiniBarY(Object delegate) {
+        try {
+            if (delegate == null) return;
+            if (ReflectUtil.getBooleanField(delegate, "islandFreeformAnimRunning", false)) return;
+            Object baseView = ReflectUtil.getField(delegate, "view");
+            if (baseView == null) return;
+            Object state = ReflectUtil.getField(baseView, "state");
+            Object lastState = ReflectUtil.getField(baseView, "lastState");
+            if (!isExactExpandedState(state) || !isExactExpandedState(lastState)) return;
+
+            float clipBottom = ReflectUtil.getFloatField(delegate, "containerClipBottomProgress", 0f);
+            int marginTop = ReflectUtil.getIntField(baseView, "islandViewMarginTop", 0);
+            float visibleHeight = clipBottom - marginTop;
+            if (visibleHeight > 0f) {
+                syncMiniBarVerticalPosition(baseView, visibleHeight);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void syncMiniBarAfterExpandedSizeUpdate(View self) {
+        if (self == null) return;
+        int expH = ReflectUtil.getIntField(self, "expandedViewHeight", 0);
+        if (expH <= 0) return;
+
+        if (CLS_FAKE_VIEW.equals(self.getClass().getName())) {
+            syncMiniBarVerticalPosition(self, expH);
+            return;
+        }
+
+        Object fakeView = ReflectUtil.getField(self, "fakeView");
+        if (fakeView != null) {
+            syncMiniBarVerticalPosition(fakeView, expH);
+        }
+
+        Object state = ReflectUtil.getField(self, "state");
+        if (!isExactExpandedState(state)) {
+            syncMiniBarVerticalPosition(self, expH);
+            return;
+        }
+
+        // In Expanded state, updateDynamicIslandView invokes expandedChangedAnimation synchronously
+        // in the same Looper message. Defer snap to the next message so animated resizes glide
+        // smoothly via syncExpandedMiniBarY, while non-animated resizes (e.g. onConfigChanged)
+        // still resync immediately without jumping early.
+        PadIslandBridge.PadViewState st = PadIslandBridge.getOrCreateState(self);
+        st.expandedResizeAnimStarted = false;
+        self.post(() -> {
+            if (!st.expandedResizeAnimStarted) {
+                int curH = ReflectUtil.getIntField(self, "expandedViewHeight", 0);
+                if (curH > 0) {
+                    syncMiniBarVerticalPosition(self, curH);
+                }
+            }
+        });
+    }
+
+    private static void syncMiniBarVerticalPosition(Object baseView, float visibleExpandedHeight) {
+        if (baseView == null || visibleExpandedHeight <= 0f) return;
+        if (isTrackingMiniWindow(baseView)) return;
+        View miniBar = (View) ReflectUtil.getField(baseView, "miniBar");
+        if (miniBar == null) return;
+
+        float marginBottom = ReflectUtil.getFloatField(baseView, "miniBarMarginBottom", 0f);
+        float barHeight = ReflectUtil.getFloatField(baseView, "miniBarHeight", 0f);
+        if (barHeight <= 0f) {
+            barHeight = miniBar.getMeasuredHeight();
+        }
+        float targetY = visibleExpandedHeight - marginBottom - barHeight;
+        if (targetY < 0f) targetY = 0f;
+        if (Math.abs(miniBar.getTranslationY() - targetY) > 0.25f) {
+            miniBar.setTranslationY(targetY);
+        }
+    }
+
+    private static boolean isTrackingMiniWindow(Object baseView) {
+        if (baseView == null) return false;
+        Object fake = ReflectUtil.getField(baseView, "fakeView");
+        if (fake == null && CLS_FAKE_VIEW.equals(baseView.getClass().getName())) {
+            fake = baseView;
+        }
+        if (fake == null) return false;
+        Object flow = ReflectUtil.invoke(fake, "getTrackingToOpenMW");
+        if (flow == null) return false;
+        return Boolean.TRUE.equals(ReflectUtil.invoke(flow, "getValue"));
+    }
+
+    private static boolean isExactExpandedState(Object state) {
+        return state != null && "Expanded".equals(state.getClass().getSimpleName());
     }
 
     private static void hookCutoutBound(XposedModule module, ClassLoader pluginCl,

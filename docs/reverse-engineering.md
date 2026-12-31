@@ -62,6 +62,10 @@
    - 双岛切换时检测 `bigIslandStateHandler.getCurrent()` 已变为新岛，则旧岛在 `z=0` 走 `SHOW_EASE = spring(0.95, 0.35)` 下沉，新岛收起置顶 `z=3` + `bringToFront()`；首次出现保留 `100ms` 延迟给日期模糊留窗。
 8. **右侧 Lottie 动效（如音乐波形）**：
    - A15 `CommonUtils.NOT_SUPPORT_LOTTIE` 包含 `|| Build.IS_TABLET`（A16 已移除），插件加载时置为 `false` 即可恢复循环动效。
+9. **展开态卡片高度变化时底部小窗下拉横条（`miniBar`）错位**：
+   - `layout/dynamic_island_child_view` 中 `id/mini_window_bar` 采用 `layout_gravity=top|center_horizontal` + `topMargin=islandViewMarginTop`，纵向位置完全依赖 `DynamicIslandBaseContentView.updateMiniBarTranslation` 计算 `translationY = expandedViewHeight - miniBarMarginBottom - miniBarHeight`。
+   - A15 中 `updateMiniBarTranslation` 为 `private` 且仅被 `updateMiniBar` 调用，而 `DynamicIslandAnimationController.onStateChange` 用异或条件 `lastIsExpanded != curIsExpanded` 过滤了 `Expanded → Expanded` 状态内更新，`DynamicIslandWindowView.updateDynamicIslandView` 亦缺少 A16 在 `dispatchUpdateEvent` 新增的 `updateMiniBarTranslation` 调用。
+   - 修复方式：在 `expandedScheduleUpdate` 中针对 `Expanded → Expanded` 按每帧 `containerClipBottomProgress - islandViewMarginTop` 平滑驱动 `miniBar.translationY`（避让 `trackingToOpenMW` 与 `islandFreeformAnimRunning`），同时在 `updateExpandedSize` 与 `expandedChangedAnimation` 中同步 `fakeView.miniBar` 及无动画/零高度差场景，使横条在卡片缩放时始终紧贴新底边。
 
 ---
 
@@ -95,7 +99,7 @@
 | `miui.systemui.dynamicisland.window.DynamicIslandWindowView` | `measureExpandedViewHeight`、`onIslandTempHide` |
 | `miui.systemui.dynamicisland.window.DynamicIslandWindowViewController` | `notificationAppearance`、`handleDynamicIsland`、`onConfigChanged` |
 | `miui.systemui.controlcenter.windowview.ControlCenterExpandController` | `notifyExpandHeightChanged`、`notifyAppearanceChanged` |
-| `miui.systemui.dynamicisland.anim.DynamicIslandAnimationDelegate` | `bigIslandScheduleUpdate`、`expandedScheduleUpdate`、`getCutoutAnimState`、`getExpandedAnimState`、`getCutoutLeft`、`getCutoutWidth`、`getCutoutTop`、`getCutoutHeight`、`getAreaLeftCollapseTransX`、`getAreaRightCollapseTransX`、`bigIslandToTempHiddenAnimation`、`expandedToTempHiddenAnimation`、`bigIslandToDeletedAnimation`、`bigIslandToHiddenAnimation`、`initToBigIslandAnimation`、`tempHiddenToBigIslandAnimation`、`bigIslandToExpandedAnimation`、`expandedToBigIslandAnimation` |
+| `miui.systemui.dynamicisland.anim.DynamicIslandAnimationDelegate` | `bigIslandScheduleUpdate`、`expandedScheduleUpdate`、`expandedChangedAnimation`、`getCutoutAnimState`、`getExpandedAnimState`、`getCutoutLeft`、`getCutoutWidth`、`getCutoutTop`、`getCutoutHeight`、`getAreaLeftCollapseTransX`、`getAreaRightCollapseTransX`、`bigIslandToTempHiddenAnimation`、`expandedToTempHiddenAnimation`、`bigIslandToDeletedAnimation`、`bigIslandToHiddenAnimation`、`initToBigIslandAnimation`、`tempHiddenToBigIslandAnimation`、`bigIslandToExpandedAnimation`、`expandedToBigIslandAnimation` |
 | `miuix.animation.FolmeEase` / `miuix.animation.controller.AnimState` / `miuix.animation.base.AnimConfig` / `miui.systemui.animation.FolmeKt` | `spring`、`add`、`setEase`、`setSpecial`、`getFolme`（动画曲线覆盖） |
 | `miui.systemui.dynamicisland.display.AvoidScreenBurnInHelper` | `start`、`updateViewForAvoidingScreenBurnIn`、`updateTranslationX`、`updateTranslationY`、`fadeBackground` |
 | `miui.systemui.dynamicisland.event.handler.SmallIslandStateHandler` | `handleReplacedState`、`handleFillInState` |
