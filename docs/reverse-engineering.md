@@ -88,6 +88,7 @@
 15. **媒体展开卡片解锁底部小窗下拉横条（`canExpandedViewSlide`）**：
    - A15 `MiuiIslandMediaController.addDynamicIslandView` 构造的媒体岛 `DynamicIslandData.extras` 携带 `miui.pkg.name`、`miui.user.id`、`miui.pending.intent`（无 `miui.sbn`），且 A15 SystemUI `DynamicIslandController.onDynamicPluginCallback("onDynamicPluginCallback_openFreeform")` 与插件 `DynamicIslandContentFakeView.startEnterAndLaunchMiniWindow()` 已原生支持经 `miui.pending.intent` 拉起小窗；但 A15 `DynamicIslandBaseContentView.canExpandedViewSlide` 显式写死了 `if (pendingIntent != null) return false` 且要求 `sbn.notification.contentIntent != null`，直接隐藏了媒体卡片的 `miniBar`。
    - 修复方式：Hook `DynamicIslandBaseContentView.canExpandedViewSlide`，对携带 `miui.pending.intent` 且无 `miui.sbn` 的媒体卡片对齐 A16 逻辑放行（保留锁屏、控制中心、应用锁、分屏、画中画、前台同包、小窗支持/黑名单与 `pendingIntent.isActivity()` 等完整校验，并在黑名单校验中正确传入 `pendingIntent`）。
+   - 下拉时 A15 `DynamicIslandContentFakeView.updateOutline` 会延伸外框并移动横条，但没有 A16 的媒体背景跟随回调。`PadMediaDrag` 只在拖拽和回弹时按外框增量延伸副本的 `MusicBgView`，复位时恢复原变换、裁剪和图层。静态卡片高度及进度条间距沿用 ROM 布局，无需为拖拽预留额外空间。
 
 ---
 

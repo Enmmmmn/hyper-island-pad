@@ -933,6 +933,7 @@ final class PluginHooks {
     }
 
     private static void hookContentAndFakeViews(XposedModule module, ClassLoader pluginCl) {
+        PadMediaDrag.install(module, pluginCl, CLS_FAKE_VIEW);
         String[] viewClasses = new String[]{CLS_CONTENT_VIEW, CLS_FAKE_VIEW};
         for (String clsName : viewClasses) {
             try {

@@ -40,7 +40,7 @@ final class SystemUiHooks {
             "com.android.systemui.statusbar.notification.DynamicIslandPluginController";
     private static final String CLS_NOTIF_EXPAND_CTRL =
             "com.android.systemui.shade.NotificationPanelExpandController";
-    private static final String CLS_MEDIA_ISLAND_LAYOUT =
+    static final String CLS_MEDIA_ISLAND_LAYOUT =
             "com.android.systemui.statusbar.notification.mediaisland.PlayerIslandConstraintLayout";
     private static final String CLS_ISLAND_CTRL =
             "com.android.systemui.statusbar.StatusBarIslandControllerImpl";
