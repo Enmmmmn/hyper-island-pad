@@ -139,6 +139,47 @@ final class PadIslandBridge {
         return isPadNoPropOnce(data);
     }
 
+    /**
+     * Checks whether the given DynamicIslandBaseContentView is currently temp-hidden
+     * (e.g., fullscreen immersive mode, shade/control center open, keyguard/bouncer).
+     * Note: during fullscreen immersive mode, view.state remains DynamicIslandState.BigIsland
+     * while windowState.isTempHidden(properties) is true.
+     */
+    static boolean isContentViewTempHidden(Object contentView) {
+        if (contentView == null) return false;
+        try {
+            Object ws = ReflectUtil.invoke(contentView, "getWindowState");
+            if (ws == null) {
+                ws = ReflectUtil.getField(contentView, "windowState");
+            }
+            if (ws == null) {
+                Object delegate = ReflectUtil.getField(contentView, "animatorDelegate");
+                if (delegate != null) {
+                    Object animCtrl = ReflectUtil.getField(delegate, "dynamicIslandAnimController");
+                    if (animCtrl != null) {
+                        ws = ReflectUtil.invoke(animCtrl, "getDynamicIslandWindowState");
+                    }
+                }
+            }
+            if (ws == null) return false;
+            Integer props = null;
+            Object data = ReflectUtil.getField(contentView, "currentIslandData");
+            if (data != null) {
+                Object p = ReflectUtil.invoke(data, "getProperties");
+                if (p instanceof Integer) {
+                    props = (Integer) p;
+                }
+            }
+            java.lang.reflect.Method isTempHidden = ReflectUtil.findMethodInHierarchy(
+                    ws.getClass(), "isTempHidden", Integer.class);
+            if (isTempHidden != null) {
+                return Boolean.TRUE.equals(isTempHidden.invoke(ws, props));
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     static int getStatusBarDatePosX(Context ctx) {
         int x = statusBarDatePosX;
         if (x > 0) return x;
@@ -584,8 +625,9 @@ final class PadIslandBridge {
                 st.padTransX = newTransX;
                 Object state = ReflectUtil.getField(v, "state");
                 boolean isBigState = state != null && "BigIsland".equals(state.getClass().getSimpleName());
-                if (isBigState) {
+                if (isBigState && !isContentViewTempHidden(v)) {
                     view.post(() -> {
+                        if (isContentViewTempHidden(v)) return;
                         // Sync BOTH the animation delegate's clip box (containerClipStart/End)
                         // AND bigIslandView.translationX atomically so minute-tick clock width changes
                         // (e.g. 9:19 -> 9:20) never cause the pill content to drift inside a stale clip rect!

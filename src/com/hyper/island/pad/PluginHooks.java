@@ -53,6 +53,8 @@ final class PluginHooks {
             "miui.systemui.dynamicisland.event.handler.SmallIslandStateHandler";
     private static final String CLS_BIG_HANDLER =
             "miui.systemui.dynamicisland.event.handler.BigIslandStateHandler";
+    private static final String CLS_EVENT_COORDINATOR =
+            "miui.systemui.dynamicisland.event.DynamicIslandEventCoordinator";
     private static final String CLS_WINDOW_STATE =
             "miui.systemui.dynamicisland.window.DynamicIslandWindowState";
     private static final String CLS_TOUCH_INTERACTOR =
@@ -132,6 +134,7 @@ final class PluginHooks {
         hookContentAndFakeViews(module, pluginCl);
         hookWindowViewAndExpandedWidth(module, pluginCl);
         hookControlCenterHide(module, pluginCl);
+        hookImmersiveFlickerGuard(module, pluginCl);
         hookAnimationDelegate(module, pluginCl);
         hookDisableBurnInShift(module, pluginCl);
         hookStateAndInteraction(module, pluginCl);
@@ -476,6 +479,10 @@ final class PluginHooks {
                 Object[] args = chain.getArgs().toArray();
                 if (usePadPillBg) {
                     args[2] = Boolean.TRUE; // use dynamic_island_background_island on backgroundView
+                    if (args.length > 3 && PadIslandBridge.isContentViewTempHidden(self)) {
+                        // Do not animate backgroundView drawable alpha back to 1.0 while temp-hidden
+                        args[3] = Boolean.TRUE;
+                    }
                 }
                 Object ret = chain.proceed(args);
                 try {
@@ -923,6 +930,47 @@ final class PluginHooks {
                 return ret;
             });
 
+            // Sync View.INVISIBLE / View.VISIBLE on Pad temp-hidden pills (matching A16
+            // moveUpAnimation.onComplete -> setViewVisible(view, View.INVISIBLE)) so an active
+            // 50dp MiBlur RenderNode never composites a ghost pill in fullscreen immersive mode,
+            // while immediately restoring View.VISIBLE whenever containerAlpha rises above 0.
+            Method containerUpdate = ReflectUtil.findDeclaredMethod(
+                    pluginCl, CLS_ANIM_DELEGATE, "containerScheduleUpdate");
+            module.hook(containerUpdate).intercept(chain -> {
+                Object ret = chain.proceed();
+                try {
+                    syncPadTempHiddenVisibility(chain.getThisObject(), false);
+                } catch (Throwable ignored) {
+                }
+                return ret;
+            });
+
+            Method onAnimComplete = ReflectUtil.findDeclaredMethod(
+                    pluginCl, CLS_ANIM_DELEGATE, "onComplete", Object.class);
+            module.hook(onAnimComplete).intercept(chain -> {
+                Object ret = chain.proceed();
+                try {
+                    syncPadTempHiddenVisibility(chain.getThisObject(), true);
+                } catch (Throwable ignored) {
+                }
+                return ret;
+            });
+
+            Class<?> baseContentCls = ReflectUtil.loadClass(pluginCl, CLS_BASE_CONTENT);
+            Method setViewVisible = ReflectUtil.findDeclaredMethod(
+                    pluginCl, CLS_ANIM_DELEGATE, "setViewVisible", baseContentCls, int.class);
+            module.hook(setViewVisible).intercept(chain -> {
+                int vis = (Integer) chain.getArg(1);
+                if (vis == View.VISIBLE) {
+                    Object delegate = chain.getThisObject();
+                    Object targetView = chain.getArg(0);
+                    if (shouldSuppressTempHiddenVisible(delegate, targetView)) {
+                        return chain.proceed(new Object[]{targetView, View.INVISIBLE});
+                    }
+                }
+                return chain.proceed();
+            });
+
             Class<?> contentViewCls = ReflectUtil.loadClass(pluginCl, CLS_CONTENT_VIEW);
             Method expChanged = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_ANIM_DELEGATE, "expandedChangedAnimation", contentViewCls);
@@ -1272,11 +1320,16 @@ final class PluginHooks {
                         }
                         if (!isInitAppear) {
                             // If this view was previously temp-hidden from Expanded via upward
-                            // slide-off (containerTransY < 0), reset Folme to the top-left pill
-                            // anchor before animating back in (matches A16 expandedToTempHiddenNoAnimation).
+                            // slide-off (containerTransY < 0), or fully hidden (alpha <= 0.02, e.g.
+                            // while clock width changed during fullscreen), reset Folme to the
+                            // up-to-date top-left pill anchor before animating back in.
                             float curTransY = ReflectUtil.getFloatField(delegate, "containerTransY", 0f);
-                            if (curTransY < -1.0f) {
+                            if (curTransY < -1.0f || baseView.getAlpha() <= 0.02f) {
                                 resetDelegateFolmeToCutout(pluginCl, delegate);
+                            }
+                            if (!PadIslandBridge.isContentViewTempHidden(baseView)
+                                    && baseView.getVisibility() == View.INVISIBLE) {
+                                setContentAndBgVisibility(baseView, View.VISIBLE);
                             }
                         }
                         int prevMode = ANIM_OVERRIDE_MODE.get();
@@ -2112,5 +2165,142 @@ final class PluginHooks {
     private static boolean isExpandedState(Object contentView) {
         Object state = ReflectUtil.getField(contentView, "state");
         return state != null && state.getClass().getSimpleName().contains("Expanded");
+    }
+
+    private static boolean isLastStateExpanded(Object contentView) {
+        Object state = ReflectUtil.getField(contentView, "lastState");
+        return state != null && state.getClass().getSimpleName().contains("Expanded");
+    }
+
+    /**
+     * Prevents DynamicIslandEventCoordinator.updateWindowHeightAnimStart from temporarily
+     * expanding the overlay window from height 0 to full screen height whenever a background
+     * notification/media/timer update fires while a Pad persistent pill is already temp-hidden
+     * (e.g. fullscreen immersive mode).
+     */
+    private static void hookImmersiveFlickerGuard(XposedModule module, ClassLoader pluginCl) {
+        try {
+            Class<?> contentViewCls = ReflectUtil.loadClass(pluginCl, CLS_CONTENT_VIEW);
+            Method updateWinAnimStart = ReflectUtil.findDeclaredMethod(
+                    pluginCl, CLS_EVENT_COORDINATOR, "updateWindowHeightAnimStart",
+                    boolean.class, contentViewCls);
+            module.hook(updateWinAnimStart).intercept(chain -> {
+                boolean needExpand = Boolean.TRUE.equals(chain.getArg(0));
+                if (!needExpand) {
+                    Object coord = chain.getThisObject();
+                    Object view = chain.getArg(1);
+                    int collapseCount = ReflectUtil.getIntField(coord, "collapseAnimationRunningCount", 0);
+                    if (collapseCount <= 0 && getCurrentWindowHeightValue(coord) == 0) {
+                        Object bigHandler = ReflectUtil.getField(coord, "bigIslandStateHandler");
+                        Object curTempShow = bigHandler != null
+                                ? ReflectUtil.invoke(bigHandler, "getCurrentTempShow") : null;
+                        Object curBig = bigHandler != null
+                                ? ReflectUtil.invoke(bigHandler, "getCurrent") : null;
+                        if (curTempShow == null
+                                && curBig != null
+                                && PadIslandBridge.isContentViewPadNoPropOnce(curBig)
+                                && PadIslandBridge.isContentViewTempHidden(curBig)
+                                && !isExpandedState(view)
+                                && !isLastStateExpanded(view)
+                                && !isCoordinatorTempHiddenChanging(coord)) {
+                            return null;
+                        }
+                    }
+                }
+                return chain.proceed();
+            });
+            module.log(Log.INFO, TAG, "hooked DynamicIslandEventCoordinator.updateWindowHeightAnimStart (immersive flicker guard)");
+        } catch (Throwable t) {
+            module.log(Log.WARN, TAG, "hook updateWindowHeightAnimStart failed", t);
+        }
+    }
+
+    private static int getCurrentWindowHeightValue(Object coordinator) {
+        if (coordinator == null) return -1;
+        Object stateFlow = ReflectUtil.getField(coordinator, "_state");
+        if (stateFlow == null) return -1;
+        Object val = ReflectUtil.invoke(stateFlow, "getValue");
+        return val instanceof Number ? ((Number) val).intValue() : -1;
+    }
+
+    private static boolean isCoordinatorTempHiddenChanging(Object coordinator) {
+        if (coordinator == null) return false;
+        Object ws = ReflectUtil.invoke(coordinator, "getWindowState");
+        if (ws == null) {
+            ws = ReflectUtil.getField(coordinator, "dynamicIslandWindowState");
+        }
+        return ws != null && Boolean.TRUE.equals(ReflectUtil.invoke(ws, "getTempHiddenChange"));
+    }
+
+    private static boolean isTempHiddenChanging(Object delegate, Object contentView) {
+        Object ws = contentView != null ? ReflectUtil.invoke(contentView, "getWindowState") : null;
+        if (ws == null && delegate != null) {
+            Object animCtrl = ReflectUtil.getField(delegate, "dynamicIslandAnimController");
+            if (animCtrl != null) {
+                ws = ReflectUtil.invoke(animCtrl, "getDynamicIslandWindowState");
+            }
+        }
+        return ws != null && Boolean.TRUE.equals(ReflectUtil.invoke(ws, "getTempHiddenChange"));
+    }
+
+    private static boolean shouldSuppressTempHiddenVisible(Object delegate, Object targetView) {
+        if (!(targetView instanceof View)) return false;
+        if (!PadIslandBridge.isContentViewPadNoPropOnce(targetView)) return false;
+        if (!PadIslandBridge.isContentViewTempHidden(targetView)) return false;
+        if (isExpandedState(targetView)) return false;
+        if (isTempHiddenChanging(delegate, targetView)) return false;
+        View v = (View) targetView;
+        Object lastState = ReflectUtil.getField(targetView, "lastState");
+        if (lastState != null && "Init".equals(lastState.getClass().getSimpleName())) {
+            return true;
+        }
+        float containerAlpha = ReflectUtil.getFloatField(delegate, "containerAlpha", 1.0f);
+        if (v.getAlpha() <= 0.02f && containerAlpha <= 0.02f) {
+            return true;
+        }
+        float containerTransY = ReflectUtil.getFloatField(delegate, "containerTransY", 0.0f);
+        return v.getVisibility() != View.VISIBLE && containerTransY <= -10.0f;
+    }
+
+    private static void syncPadTempHiddenVisibility(Object delegate, boolean onComplete) {
+        if (delegate == null) return;
+        Object viewObj = ReflectUtil.getField(delegate, "view");
+        if (!(viewObj instanceof View)) return;
+        View v = (View) viewObj;
+        if (!PadIslandBridge.isContentViewPadNoPropOnce(v)) return;
+
+        float containerAlpha = ReflectUtil.getFloatField(delegate, "containerAlpha", 1.0f);
+        float containerTransY = ReflectUtil.getFloatField(delegate, "containerTransY", 0.0f);
+        boolean tempHidden = PadIslandBridge.isContentViewTempHidden(v);
+        boolean expanded = isExpandedState(v);
+
+        if (containerAlpha > 0.02f && (!tempHidden || expanded || isTempHiddenChanging(delegate, v))) {
+            if (v.getVisibility() == View.INVISIBLE) {
+                setContentAndBgVisibility(v, View.VISIBLE);
+            }
+        } else if (tempHidden && !expanded
+                && (containerAlpha <= (onComplete ? 0.02f : 0.005f)
+                        || (onComplete && containerTransY <= -10.0f))) {
+            if (v.getVisibility() == View.VISIBLE) {
+                setContentAndBgVisibility(v, View.INVISIBLE);
+            }
+        }
+    }
+
+    private static void setContentAndBgVisibility(View contentView, int visibility) {
+        if (contentView == null) return;
+        if (contentView.getVisibility() != visibility) {
+            contentView.setVisibility(visibility);
+        }
+        Object bgObj = ReflectUtil.invoke(contentView, "getBackgroundView");
+        if (bgObj == null) {
+            bgObj = ReflectUtil.getField(contentView, "backgroundView");
+        }
+        if (bgObj instanceof View) {
+            View bg = (View) bgObj;
+            if (bg.getVisibility() != visibility) {
+                bg.setVisibility(visibility);
+            }
+        }
     }
 }

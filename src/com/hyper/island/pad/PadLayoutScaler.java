@@ -14,6 +14,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.lang.reflect.Method;
+import java.util.WeakHashMap;
 
 /**
  * Adapts the existing HyperOS 3.0 phone island layout hierarchy IN PLACE to match
@@ -297,10 +298,17 @@ final class PadLayoutScaler {
         }
     }
 
+    private static final int BG_MODE_NORMAL = 0;
+    private static final int BG_MODE_PAD_BLUR = 1;
+    private static final int BG_MODE_PAD_SOLID = 2;
+    private static final WeakHashMap<View, Integer> CONTAINER_BG_MODES = new WeakHashMap<>();
+
     /**
      * Exact port of A16 PadDynamicIslandAnimationDelegateHelper.updateBigIslandContainerBackground.
      * Applies 50dp MiBlur + blend colors on advanced-blur tablets, or translucent #A82E2E2E fallback,
      * and restores normal solid black container background when expanded or for prop==0 once-islands.
+     * Idempotent per container to prevent 1-frame MiBlur clear-and-rebuild flashes on repeated
+     * updateDarkLightMode calls (including during fullscreen immersive updates).
      */
     static void applyPadContainerBackground(ClassLoader pluginCl, View container, boolean padBigStyle) {
         if (container == null) return;
@@ -315,22 +323,45 @@ final class PadLayoutScaler {
             Method setBlendColors = blurCls.getDeclaredMethod(
                     "setMiBackgroundBlendColors", View.class, int[].class);
 
+            int desiredMode;
             if (padBigStyle) {
                 boolean blurOpened = Boolean.TRUE.equals(getBlurOpened.invoke(null, ctx));
                 boolean isLowDevice = isLowOrMidLowDevice(pluginCl);
-                if (!isLowDevice && blurOpened && container.getParent() != null) {
-                    clearBlend.invoke(null, container);
-                    setBgBlurMode.invoke(null, container, 1);
-                    setBgBlurRadius.invoke(null, container, ReflectUtil.dp(ctx, 50.0f));
-                    setViewBlurMode.invoke(null, container, 1);
-                    setBlendColors.invoke(null, container, PAD_BLUR_BLEND_COLORS);
-                    container.setBackground(null);
-                } else {
-                    clearBlend.invoke(null, container);
-                    setViewBlurMode.invoke(null, container, 0);
-                    setBgBlurMode.invoke(null, container, 0);
-                    container.setBackground(new ColorDrawable(COLOR_PAD_BIG_ISLAND_BG));
+                desiredMode = (!isLowDevice && blurOpened && container.getParent() != null)
+                        ? BG_MODE_PAD_BLUR
+                        : BG_MODE_PAD_SOLID;
+            } else {
+                desiredMode = BG_MODE_NORMAL;
+            }
+
+            Integer prevMode;
+            synchronized (CONTAINER_BG_MODES) {
+                prevMode = CONTAINER_BG_MODES.get(container);
+            }
+            if (prevMode != null && prevMode == desiredMode) {
+                if (desiredMode == BG_MODE_PAD_BLUR && container.getBackground() == null) {
+                    return;
                 }
+                if (desiredMode == BG_MODE_PAD_SOLID && container.getBackground() instanceof ColorDrawable) {
+                    return;
+                }
+                if (desiredMode == BG_MODE_NORMAL && container.getBackground() != null) {
+                    return;
+                }
+            }
+
+            if (desiredMode == BG_MODE_PAD_BLUR) {
+                clearBlend.invoke(null, container);
+                setBgBlurMode.invoke(null, container, 1);
+                setBgBlurRadius.invoke(null, container, ReflectUtil.dp(ctx, 50.0f));
+                setViewBlurMode.invoke(null, container, 1);
+                setBlendColors.invoke(null, container, PAD_BLUR_BLEND_COLORS);
+                container.setBackground(null);
+            } else if (desiredMode == BG_MODE_PAD_SOLID) {
+                clearBlend.invoke(null, container);
+                setViewBlurMode.invoke(null, container, 0);
+                setBgBlurMode.invoke(null, container, 0);
+                container.setBackground(new ColorDrawable(COLOR_PAD_BIG_ISLAND_BG));
             } else {
                 clearBlend.invoke(null, container);
                 setViewBlurMode.invoke(null, container, 0);
@@ -342,6 +373,9 @@ final class PadLayoutScaler {
                     bg = ctx.getResources().getDrawable(bgId, ctx.getTheme());
                 }
                 container.setBackground(bg != null ? bg : new ColorDrawable(Color.BLACK));
+            }
+            synchronized (CONTAINER_BG_MODES) {
+                CONTAINER_BG_MODES.put(container, desiredMode);
             }
         } catch (Throwable t) {
             Log.w(TAG, "applyPadContainerBackground fallback: " + t.getMessage());
