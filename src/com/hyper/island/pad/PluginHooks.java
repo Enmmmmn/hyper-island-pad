@@ -88,11 +88,15 @@ final class PluginHooks {
     private static final int ANIM_MODE_PAD_SLIDE_OFF = 6;
     private static final int ANIM_MODE_PAD_SLIDE_IN = 7;
     private static final int ANIM_MODE_PAD_EXP_TO_HIDDEN = 8;
+    private static final int ANIM_MODE_PAD_APP_RETURN = 9;
 
     private static final ThreadLocal<Integer> ANIM_OVERRIDE_MODE =
             ThreadLocal.withInitial(() -> ANIM_MODE_NONE);
     private static final ThreadLocal<Object> ANIM_OVERRIDE_DELEGATE = new ThreadLocal<>();
+    private static final ThreadLocal<Long> ANIM_OVERRIDE_DELAY_MS =
+            ThreadLocal.withInitial(() -> 0L);
     private static volatile Object cachedPadChangeEase = null;
+    private static volatile Object cachedFastOutSlowInEase = null;
 
     private static final Set<ClassLoader> HOOKED_LOADERS =
             Collections.newSetFromMap(new WeakHashMap<>());
@@ -991,6 +995,44 @@ final class PluginHooks {
         return ease;
     }
 
+    /**
+     * Exact A16 DynamicIslandAnimationDelegate.EASE_FAST_OUT_SLOW_IN:
+     * FolmeEase.bezier(0.4f, 0.0f, 0.2f, 1.0f, 250L).
+     */
+    private static Object getOrCreateFastOutSlowInEase(ClassLoader pluginCl) {
+        Object ease = cachedFastOutSlowInEase;
+        if (ease != null) return ease;
+        try {
+            Method bezier = ReflectUtil.findDeclaredMethod(
+                    pluginCl, CLS_FOLME_EASE, "bezier",
+                    float.class, float.class, float.class, float.class, long.class);
+            ease = bezier.invoke(null, 0.4f, 0.0f, 0.2f, 1.0f, 250L);
+            cachedFastOutSlowInEase = ease;
+        } catch (Throwable ignored) {
+        }
+        return ease;
+    }
+
+    private static boolean isToScreenLockNoAnim(Object delegate) {
+        if (delegate == null) return false;
+        try {
+            Object animCtrl = ReflectUtil.getField(delegate, "dynamicIslandAnimController");
+            Object winState = animCtrl != null
+                    ? ReflectUtil.invoke(animCtrl, "getDynamicIslandWindowState") : null;
+            return winState != null
+                    && Boolean.TRUE.equals(ReflectUtil.invoke(winState, "isToScreenLockNoAnimation"));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean hasOtherBigIsland(Object delegate, Object selfView) {
+        if (delegate == null) return false;
+        Object bigHandler = ReflectUtil.getField(delegate, "bigIslandStateHandler");
+        Object curBig = bigHandler != null ? ReflectUtil.invoke(bigHandler, "getCurrent") : null;
+        return curBig != null && curBig != selfView;
+    }
+
     private static void cancelViewFolme(ClassLoader pluginCl, View view) {
         if (view == null) return;
         try {
@@ -1038,6 +1080,7 @@ final class PluginHooks {
             int appearWrapped = 0;
             int expandWrapped = 0;
             int slideOffWrapped = 0;
+            int appReturnWrapped = 0;
             for (Method m : delegateCls.getDeclaredMethods()) {
                 String name = m.getName();
                 if ("bigIslandToTempHiddenAnimation".equals(name)
@@ -1054,9 +1097,7 @@ final class PluginHooks {
                             // using PAD_BOTTOM_ISLAND_HIDDEN_EASE (spring 0.95, 0.35 = SHOW_EASE)
                             // so the incoming island smoothly covers it instead of it vanishing abruptly.
                             View baseView = (View) ReflectUtil.getField(delegate, "view");
-                            Object bigHandler = ReflectUtil.getField(delegate, "bigIslandStateHandler");
-                            Object curBig = bigHandler != null ? ReflectUtil.invoke(bigHandler, "getCurrent") : null;
-                            if (curBig != null && curBig != baseView) {
+                            if (hasOtherBigIsland(delegate, baseView)) {
                                 targetMode = ANIM_MODE_OVERLAP_HIDE;
                             }
                         }
@@ -1102,6 +1143,38 @@ final class PluginHooks {
                         }
                     });
                     slideOffWrapped++;
+                } else if ("appExpandedToBigIslandAnimation".equals(name) && m.getParameterCount() == 2) {
+                    // Exact A16 Tablet appExpandedToBigIslandAnimation (also covers miniWindowToBigIslandAnimation):
+                    // reset Folme start state to getMultiTopIslandAnimState (top-left pill anchor,
+                    // 1.1x settle-in or 0.8x when replacing another pill) and animate with SHOW_EASE
+                    // + 50ms/0ms delay instead of phone APPEAR_EASE flying in from stale/small-island X.
+                    m.setAccessible(true);
+                    module.hook(m).intercept(chain -> {
+                        Object delegate = chain.getThisObject();
+                        View baseView = (View) ReflectUtil.getField(delegate, "view");
+                        if (baseView == null || !PadIslandBridge.isContentViewPadNoPropOnce(baseView)) {
+                            return chain.proceed();
+                        }
+                        boolean otherBig = hasOtherBigIsland(delegate, baseView);
+                        ReflectUtil.invoke(baseView, "updateBigIslandLayout");
+                        resetDelegateFolmeToPadAppReturn(pluginCl, delegate, baseView, otherBig);
+
+                        int prevMode = ANIM_OVERRIDE_MODE.get();
+                        Object prevDel = ANIM_OVERRIDE_DELEGATE.get();
+                        long prevDelay = ANIM_OVERRIDE_DELAY_MS.get();
+                        ANIM_OVERRIDE_MODE.set(ANIM_MODE_PAD_APP_RETURN);
+                        ANIM_OVERRIDE_DELEGATE.set(delegate);
+                        ANIM_OVERRIDE_DELAY_MS.set(otherBig ? 0L : 50L);
+                        try {
+                            return chain.proceed();
+                        } finally {
+                            ANIM_OVERRIDE_MODE.set(prevMode);
+                            ANIM_OVERRIDE_DELAY_MS.set(prevDelay);
+                            if (prevDel == null) ANIM_OVERRIDE_DELEGATE.remove();
+                            else ANIM_OVERRIDE_DELEGATE.set(prevDel);
+                        }
+                    });
+                    appReturnWrapped++;
                 } else if ("initToBigIslandAnimation".equals(name)
                         || "tempHiddenToBigIslandAnimation".equals(name)) {
                     final boolean isInitAppear = "initToBigIslandAnimation".equals(name);
@@ -1188,8 +1261,7 @@ final class PluginHooks {
                         int mode = ANIM_OVERRIDE_MODE.get();
                         if (mode == ANIM_MODE_PAD_SLIDE_OFF || mode == ANIM_MODE_PAD_SLIDE_IN) {
                             Object slideOff = buildPadSlideOffAnimState(
-                                    pluginCl, chain.getThisObject(), addFloatProp,
-                                    mode == ANIM_MODE_PAD_SLIDE_OFF);
+                                    pluginCl, chain.getThisObject(), addFloatProp);
                             if (slideOff != null) {
                                 return slideOff;
                             }
@@ -1209,12 +1281,11 @@ final class PluginHooks {
                     Method getHiddenState = ReflectUtil.findDeclaredMethod(
                             pluginCl, CLS_ANIM_DELEGATE, "getHiddenAnimState");
                     module.hook(getHiddenState).intercept(chain -> {
-                        if (ANIM_OVERRIDE_MODE.get() == ANIM_MODE_PAD_EXP_TO_HIDDEN) {
-                            Object delegate = chain.getThisObject();
-                            View baseView = (View) ReflectUtil.getField(delegate, "view");
-                            Object bigHandler = ReflectUtil.getField(delegate, "bigIslandStateHandler");
-                            Object curBig = bigHandler != null ? ReflectUtil.invoke(bigHandler, "getCurrent") : null;
-                            if (curBig != null && curBig != baseView) {
+                        int mode = ANIM_OVERRIDE_MODE.get();
+                        Object delegate = chain.getThisObject();
+                        View baseView = (View) ReflectUtil.getField(delegate, "view");
+                        if (mode == ANIM_MODE_PAD_EXP_TO_HIDDEN) {
+                            if (hasOtherBigIsland(delegate, baseView)) {
                                 // Another island is taking over the top-left pill (date is hiding):
                                 // shrink underneath it at z=0 (matches A16 getHiddenAnimStatePad).
                                 ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
@@ -1232,10 +1303,25 @@ final class PluginHooks {
                                 }
                             } else {
                                 Object slideOff = buildPadSlideOffAnimState(
-                                        pluginCl, delegate, addFloatProp, true);
+                                        pluginCl, delegate, addFloatProp);
                                 if (slideOff != null) {
                                     return slideOff;
                                 }
+                            }
+                        } else if (baseView != null && PadIslandBridge.isContentViewPadNoPropOnce(baseView)) {
+                            // Never park hidden Pad islands at phone center-right smallIsland coords
+                            // (e.g. hiddenChangedAnimation while target app is open).
+                            int prev = ANIM_OVERRIDE_MODE.get();
+                            ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
+                            try {
+                                Object cutoutState = ReflectUtil.invoke(delegate, "getCutoutAnimState");
+                                if (cutoutState != null) {
+                                    View bgView = (View) ReflectUtil.getField(baseView, "backgroundView");
+                                    if (bgView != null) bgView.setZ(0.0f);
+                                    return cutoutState;
+                                }
+                            } finally {
+                                ANIM_OVERRIDE_MODE.set(prev);
                             }
                         }
                         return chain.proceed();
@@ -1330,6 +1416,51 @@ final class PluginHooks {
                             args[1] = showEase;
                             return chain.proceed(args);
                         }
+                    } else if (mode == ANIM_MODE_PAD_APP_RETURN && delegate != null) {
+                        // Exact A16 Tablet appExpandedToBigIslandAnimation: SHOW_EASE + 50ms (or 0ms) delay
+                        Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
+                        if (showEase != null) {
+                            try {
+                                setEase.invoke(chain.getThisObject(), showEase);
+                            } catch (Throwable ignored) {
+                            }
+                            long delay = ANIM_OVERRIDE_DELAY_MS.get();
+                            ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
+                            try {
+                                return setSpec4.invoke(chain.getThisObject(),
+                                        chain.getArg(0), showEase, delay, chain.getArg(2));
+                            } finally {
+                                ANIM_OVERRIDE_MODE.set(mode);
+                            }
+                        }
+                    } else if (mode == ANIM_MODE_PAD_SLIDE_OFF && delegate != null) {
+                        // A15 supportShowElementAndFreeformAnim() returns false on A15 Pad launcher,
+                        // causing expandedToDeleted/TempHidden to degrade from SHOW_EASE (0.95, 0.35)
+                        // to fast HIDDEN_EASE (1.0, 0.2). Restore A16's exact SHOW_EASE unless screen-lock.
+                        if (!isToScreenLockNoAnim(delegate)) {
+                            Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
+                            if (showEase != null) {
+                                Object[] args = chain.getArgs().toArray();
+                                args[1] = showEase;
+                                return chain.proceed(args);
+                            }
+                        }
+                    } else if (mode == ANIM_MODE_PAD_SLIDE_IN && delegate != null) {
+                        // Exact A16 initToExpandedAnimation on Tablet:
+                        // CONTAINER_TRANS_Y uses EASE_FAST_OUT_SLOW_IN = bezier(0.4, 0.0, 0.2, 1.0, 250ms).
+                        Object fastOutSlowIn = getOrCreateFastOutSlowInEase(pluginCl);
+                        Object transYProp = ReflectUtil.getStaticField(
+                                pluginCl, CLS_ANIM_DELEGATE, "CONTAINER_TRANS_Y");
+                        if (fastOutSlowIn != null && transYProp != null) {
+                            try {
+                                setEase.invoke(chain.getThisObject(), fastOutSlowIn);
+                            } catch (Throwable ignored) {
+                            }
+                            Object[] args = chain.getArgs().toArray();
+                            args[0] = transYProp;
+                            args[1] = fastOutSlowIn;
+                            return chain.proceed(args);
+                        }
                     } else if (mode == ANIM_MODE_EXPAND_COLLAPSE && delegate != null) {
                         Object inEase = chain.getArg(1);
                         Object changeEase = ReflectUtil.getField(delegate, "CHANGE_EASE");
@@ -1378,6 +1509,29 @@ final class PluginHooks {
                         args[2] = 100L; // match A16 L4506 100ms delay for date blur-out head start
                         return chain.proceed(args);
                     }
+                } else if (mode == ANIM_MODE_PAD_APP_RETURN) {
+                    Object delegate = ANIM_OVERRIDE_DELEGATE.get();
+                    Object showEase = delegate != null ? ReflectUtil.getField(delegate, "SHOW_EASE") : null;
+                    if (showEase != null) {
+                        try {
+                            setEase.invoke(chain.getThisObject(), showEase);
+                        } catch (Throwable ignored) {
+                        }
+                        Object[] args = chain.getArgs().toArray();
+                        args[1] = showEase;
+                        args[2] = ANIM_OVERRIDE_DELAY_MS.get();
+                        return chain.proceed(args);
+                    }
+                } else if (mode == ANIM_MODE_PAD_SLIDE_OFF) {
+                    Object delegate = ANIM_OVERRIDE_DELEGATE.get();
+                    if (delegate != null && !isToScreenLockNoAnim(delegate)) {
+                        Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
+                        if (showEase != null) {
+                            Object[] args = chain.getArgs().toArray();
+                            args[1] = showEase;
+                            return chain.proceed(args);
+                        }
+                    }
                 } else if (mode == ANIM_MODE_OVERLAP_HIDE || mode == ANIM_MODE_PAD_TEMP_APPEAR) {
                     Object delegate = ANIM_OVERRIDE_DELEGATE.get();
                     Object showEase = delegate != null ? ReflectUtil.getField(delegate, "SHOW_EASE") : null;
@@ -1397,19 +1551,19 @@ final class PluginHooks {
 
             module.log(Log.INFO, TAG, "hooked Pad anim curves (hide=" + hideWrapped
                     + ", appear=" + appearWrapped + ", expand/collapse=" + expandWrapped
-                    + ", slideOff=" + slideOffWrapped + ")");
+                    + ", slideOff=" + slideOffWrapped + ", appReturn=" + appReturnWrapped + ")");
         } catch (Throwable t) {
             module.log(Log.WARN, TAG, "hook Pad anim curves failed", t);
         }
     }
 
     /**
-     * Exact port of A16 DynamicIslandAnimationDelegate.getSlideOffAnimStatePad():
-     * keeps the expanded card centered at full size and translates it cleanly above the top edge
-     * (including drop shadow clearance) instead of flying into the top-left status-bar date area.
+     * Exact 1:1 port of A16 DynamicIslandAnimationDelegate.getSlideOffAnimStatePad():
+     * keeps the expanded card centered at full opacity and translates it cleanly above the top edge
+     * (CONTAINER_TRANS_Y = -getExpandedHeight()) instead of flying into the top-left date area.
      */
     private static Object buildPadSlideOffAnimState(ClassLoader pluginCl, Object delegate,
-                                                    Method addFloatProp, boolean fadeOut) {
+                                                    Method addFloatProp) {
         if (delegate == null) return null;
         try {
             Object expState = ReflectUtil.invoke(delegate, "getExpandedAnimState");
@@ -1418,18 +1572,9 @@ final class PluginHooks {
             if (expState == null || !(expHeightObj instanceof Number) || transYProp == null) {
                 return null;
             }
-            View baseView = (View) ReflectUtil.getField(delegate, "view");
-            float extraShadow = (baseView != null)
-                    ? ReflectUtil.dpFloat(baseView.getContext(), 40.0f)
-                    : 0f;
-            float slideOffY = -(((Number) expHeightObj).floatValue() + extraShadow);
+            float slideOffY = -((Number) expHeightObj).floatValue();
             addFloatProp.invoke(expState, transYProp, slideOffY, new long[0]);
-            if (fadeOut) {
-                Object alphaProp = ReflectUtil.getStaticField(pluginCl, CLS_ANIM_DELEGATE, "CONTAINER_ALPHA");
-                if (alphaProp != null) {
-                    addFloatProp.invoke(expState, alphaProp, 0.0f, new long[0]);
-                }
-            }
+            View baseView = (View) ReflectUtil.getField(delegate, "view");
             if (baseView != null) {
                 View bgView = (View) ReflectUtil.getField(baseView, "backgroundView");
                 if (bgView != null) {
@@ -1442,31 +1587,86 @@ final class PluginHooks {
         }
     }
 
+    /**
+     * Exact port of A16 DynamicIslandAnimationDelegate.getMultiTopIslandAnimState(view) + setTo():
+     * anchors appExpandedToBigIslandAnimation / miniWindowToBigIslandAnimation right at the top-left
+     * Pad pill (1.1x settle-in when solo, 0.8x when another pill is showing) so returning from the
+     * target app never flies in sideways from a stale phone/small-island coordinate.
+     */
+    private static void resetDelegateFolmeToPadAppReturn(ClassLoader pluginCl, Object delegate,
+                                                         View baseView, boolean hasOtherBig) {
+        if (delegate == null || baseView == null) return;
+        int prevMode = ANIM_OVERRIDE_MODE.get();
+        ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
+        try {
+            Object startState = ReflectUtil.invoke(delegate, "getCutoutAnimState");
+            if (startState == null) return;
+
+            if (!hasOtherBig) {
+                int bigW = ReflectUtil.getIntField(baseView, "bigIslandViewWidth", 0);
+                int bigH = ReflectUtil.getIntField(baseView, "islandViewHeight", 0);
+                if (bigW > 0 && bigH > 0) {
+                    PadIslandBridge.PadViewState st = PadIslandBridge.getState(baseView);
+                    int bigX = ReflectUtil.getIntField(baseView, "bigIslandX", 0);
+                    int left = bigX + (st != null ? st.padTransX : 0);
+                    int top = ReflectUtil.getIntField(baseView, "islandViewMarginTop", 0);
+
+                    Class<?> floatPropCls = ReflectUtil.loadClass(pluginCl, CLS_FLOAT_PROP);
+                    Method addFloatProp = ReflectUtil.findDeclaredMethod(
+                            pluginCl, CLS_ANIM_STATE, "add", floatPropCls, float.class, long[].class);
+                    Object pStart = ReflectUtil.getStaticField(pluginCl, CLS_ANIM_DELEGATE, "CONTAINER_CLIP_START_PROGRESS");
+                    Object pEnd = ReflectUtil.getStaticField(pluginCl, CLS_ANIM_DELEGATE, "CONTAINER_CLIP_END_PROGRESS");
+                    Object pTop = ReflectUtil.getStaticField(pluginCl, CLS_ANIM_DELEGATE, "CONTAINER_CLIP_TOP_PROGRESS");
+                    Object pBottom = ReflectUtil.getStaticField(pluginCl, CLS_ANIM_DELEGATE, "CONTAINER_CLIP_BOTTOM_PROGRESS");
+                    Object pScale = ReflectUtil.getStaticField(pluginCl, CLS_ANIM_DELEGATE, "BIG_ISLAND_SCALE");
+
+                    if (pStart != null) addFloatProp.invoke(startState, pStart, left - bigW * 0.05f, new long[0]);
+                    if (pEnd != null) addFloatProp.invoke(startState, pEnd, (left + bigW) + bigW * 0.05f, new long[0]);
+                    if (pTop != null) addFloatProp.invoke(startState, pTop, top - bigH * 0.05f, new long[0]);
+                    if (pBottom != null) addFloatProp.invoke(startState, pBottom, (top + bigH) + bigH * 0.05f, new long[0]);
+                    if (pScale != null) addFloatProp.invoke(startState, pScale, 1.1f, new long[0]);
+                }
+            }
+
+            applyDelegateFolmeSetTo(pluginCl, delegate, startState);
+        } catch (Throwable ignored) {
+        } finally {
+            ANIM_OVERRIDE_MODE.set(prevMode);
+        }
+    }
+
     private static void resetDelegateFolmeToCutout(ClassLoader pluginCl, Object delegate) {
         if (delegate == null) return;
         int prevMode = ANIM_OVERRIDE_MODE.get();
         ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
         try {
-            Class<?> folmeObjCls = ReflectUtil.loadClass(pluginCl, "miuix.animation.FolmeObject");
-            Method getFolme = ReflectUtil.findDeclaredMethod(pluginCl, CLS_FOLME_KT, "getFolme", folmeObjCls);
-            Object folme = getFolme.invoke(null, delegate);
             Object cutoutState = ReflectUtil.invoke(delegate, "getCutoutAnimState");
-            if (folme == null || cutoutState == null) return;
-            Method setTo = ReflectUtil.findMethodInHierarchy(folme.getClass(), "setTo", Object.class);
-            if (setTo != null) {
-                setTo.invoke(folme, cutoutState);
-                return;
-            }
-            Object state = ReflectUtil.invoke(folme, "state");
-            if (state != null) {
-                Method stateSetTo = ReflectUtil.findMethodInHierarchy(state.getClass(), "setTo", Object.class);
-                if (stateSetTo != null) {
-                    stateSetTo.invoke(state, cutoutState);
-                }
+            if (cutoutState != null) {
+                applyDelegateFolmeSetTo(pluginCl, delegate, cutoutState);
             }
         } catch (Throwable ignored) {
         } finally {
             ANIM_OVERRIDE_MODE.set(prevMode);
+        }
+    }
+
+    private static void applyDelegateFolmeSetTo(ClassLoader pluginCl, Object delegate, Object animState)
+            throws Exception {
+        Class<?> folmeObjCls = ReflectUtil.loadClass(pluginCl, "miuix.animation.FolmeObject");
+        Method getFolme = ReflectUtil.findDeclaredMethod(pluginCl, CLS_FOLME_KT, "getFolme", folmeObjCls);
+        Object folme = getFolme.invoke(null, delegate);
+        if (folme == null || animState == null) return;
+        Method setTo = ReflectUtil.findMethodInHierarchy(folme.getClass(), "setTo", Object.class);
+        if (setTo != null) {
+            setTo.invoke(folme, animState);
+            return;
+        }
+        Object state = ReflectUtil.invoke(folme, "state");
+        if (state != null) {
+            Method stateSetTo = ReflectUtil.findMethodInHierarchy(state.getClass(), "setTo", Object.class);
+            if (stateSetTo != null) {
+                stateSetTo.invoke(state, animState);
+            }
         }
     }
 
