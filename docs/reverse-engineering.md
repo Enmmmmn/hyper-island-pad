@@ -76,6 +76,9 @@
    - A15 使用旧版 AndroidX `PaletteUtils.extractTopThreeTargetColors(bitmap)` 取色，并在 `lottieValueCallback` 中给顶部/底部叠加 `85% (0xD9)` / `70% (0xB3)` 透明度；
    - A16 改用 `MiPalette.getMainColorHCT(bitmap)`（5-5-5 RGB 量化 + 16 盒中位切分 + HCT `chroma>=20` / `tone∈[20,80]→[10,90]→[5,95]` 三级过滤）+ `MiPalette.getPaletteColor`（顶部 `tertiary`：`hue+60, chroma=24, tone=85`；底部 `primary`：`hue, max(chroma,56), tone=70`），并在 `GradientLottieValueCallback` 中统一使用 **`60% (153 / 0x99)`** 透明度。
    - 修复方式：复用 A15 `MiuiSystemUI` 同进程内置的 `com.google.ux.material.libmonet.hct.Hct` 在 [PadMusicWavePalette.java](../src/com/hyper/island/pad/PadMusicWavePalette.java) 纯 Java 1:1 复刻 A16 取色与 HCT 调色板公式，拦截 `IslandIconViewHolder.setLottieColor(Bitmap)` 与 `lottieValueCallback.getValue` 返回一致的 60% 透明渐变色。
+13. **HyperOS 4 应用计时岛数字在 A15 上消失（如录屏 4.16.3.9.1 的 `sameWidthDigitInfo.timerInfo`）**：
+   - HyperOS 4 协议允许 `timerInfo` 省略 `timerSystemCurrent`（仅传 `timerType` 与 `timerWhen`），由新插件自动以 `System.currentTimeMillis()` 兜底；而 HyperOS 3.0（A15）与 3.3（A16）的 `IslandSameWidthDigitViewHolder.bind` 在 `timerSystemCurrent == null` 时直接将 `HyperChronometer` 置为 `View.GONE`。
+   - 修复方式：Hook `miui.systemui.dynamicisland.model.TimerInfo` 与 `miui.systemui.notification.focus.model.TimerInfo` 的 `getTimerSystemCurrent()`，当返回 `null` 且 `timerWhen != null` 时兜底返回 `System.currentTimeMillis()`（`elapsedRealtime + timerWhen - currentTimeMillis` 恒等于开机基准下的准确起始时刻，既覆盖胶囊右侧计时也覆盖展开卡片）。
 
 ---
 
@@ -105,6 +108,7 @@
 | `miui.systemui.dynamicisland.template.IslandTemplateBuilder` & `IslandTemplateFactory` | `updateCutoutWidth` |
 | `miui.systemui.dynamicisland.module.IslandModuleViewHolderAdapter` | `createModuleViewHolder` |
 | `miui.systemui.dynamicisland.module.IslandIconViewHolder` & `$Companion$lottieValueCallback` | `setLottieColor`、`getValue`（复用 SystemUI `libmonet.hct.Hct` 复刻 A16 `MiPalette` 取色与 60% 透明度） |
+| `miui.systemui.dynamicisland.model.TimerInfo` & `miui.systemui.notification.focus.model.TimerInfo` | `getTimerSystemCurrent`（缺省且 `timerWhen != null` 时以 `System.currentTimeMillis()` 兜底，兼容省略该字段的 HyperOS 4 计时岛） |
 | `miui.systemui.dynamicisland.window.content.DynamicIslandBaseContentView` | `calculateBigIslandWidth`、`calculateBigIslandY`、`getCurrentBigIslandX`、`doBigIslandAnim`、`hasSmallIsland`、`updateExpandedSize`、`updateMedianLuma`、`updateShadow`、`updateDarkLightMode` |
 | `miui.systemui.dynamicisland.window.content.DynamicIslandContentView` | `updateExpandedView`、`updateExpandViewBlur` |
 | `miui.systemui.dynamicisland.window.DynamicIslandWindowView` | `measureExpandedViewHeight`、`onIslandTempHide` |

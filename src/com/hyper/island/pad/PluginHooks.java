@@ -83,6 +83,10 @@ final class PluginHooks {
             "miuix.animation.utils.EaseManager$EaseStyle";
     private static final String CLS_ISLAND_DATA =
             "com.android.systemui.plugins.miui.dynamicisland.DynamicIslandData";
+    private static final String CLS_ISLAND_TIMER_INFO =
+            "miui.systemui.dynamicisland.model.TimerInfo";
+    private static final String CLS_FOCUS_TIMER_INFO =
+            "miui.systemui.notification.focus.model.TimerInfo";
 
     private static final int ANIM_MODE_NONE = 0;
     private static final int ANIM_MODE_FAST_HIDE = 1;
@@ -282,6 +286,32 @@ final class PluginHooks {
             module.log(Log.INFO, TAG, "hooked IslandTemplateBuilder.updateCutoutWidth");
         } catch (Throwable t) {
             module.log(Log.WARN, TAG, "hook IslandTemplateBuilder.updateCutoutWidth failed", t);
+        }
+
+        // 5) TimerInfo.getTimerSystemCurrent() null fallback (both island capsule & focus expanded card):
+        //    HyperOS 4 apps (e.g. com.miui.screenrecorder 4.16.3.9.1) omit "timerSystemCurrent" in
+        //    timerInfo JSON; on HyperOS 3.0/3.3, IslandSameWidthDigitViewHolder.bind hides the
+        //    chronometer (View.GONE) when timerSystemCurrent == null. Fall back to
+        //    System.currentTimeMillis() whenever timerWhen != null (elapsedRealtime + timerWhen - now
+        //    is constant across calls and equals exact recording start time in elapsedRealtime).
+        for (String timerCls : new String[]{CLS_ISLAND_TIMER_INFO, CLS_FOCUS_TIMER_INFO}) {
+            try {
+                Method getSysCur = ReflectUtil.findDeclaredMethod(
+                        pluginCl, timerCls, "getTimerSystemCurrent");
+                module.hook(getSysCur).intercept(chain -> {
+                    Object ret = chain.proceed();
+                    if (ret == null) {
+                        Object timerWhen = ReflectUtil.getField(chain.getThisObject(), "timerWhen");
+                        if (timerWhen != null) {
+                            return System.currentTimeMillis();
+                        }
+                    }
+                    return ret;
+                });
+                module.log(Log.INFO, TAG, "hooked " + timerCls + ".getTimerSystemCurrent fallback");
+            } catch (Throwable t) {
+                module.log(Log.WARN, TAG, "hook " + timerCls + ".getTimerSystemCurrent failed", t);
+            }
         }
     }
 
