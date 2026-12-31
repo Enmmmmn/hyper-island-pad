@@ -30,8 +30,28 @@ final class PadIslandBridge {
         int padTransX;
         int padIslandWidth;
         int padHeight;
+        int lastAppliedMarginTop = -1;
         boolean padNoPropOnce = true;
         boolean expandedResizeAnimStarted;
+
+        // Deduplication slots for redundant doBigIslandAnim calls (real vs fake)
+        long lastRealAnimTimeMs;
+        WeakReference<Object> lastRealAnimData;
+        WeakReference<View> lastRealAnimContainer;
+        int lastRealAnimLeft;
+        int lastRealAnimRight;
+        int lastRealAnimTotal;
+        int lastRealAnimMargin;
+        int lastRealAnimTransX;
+
+        long lastFakeAnimTimeMs;
+        WeakReference<Object> lastFakeAnimData;
+        WeakReference<View> lastFakeAnimContainer;
+        int lastFakeAnimLeft;
+        int lastFakeAnimRight;
+        int lastFakeAnimTotal;
+        int lastFakeAnimMargin;
+        int lastFakeAnimTransX;
     }
 
     private static final WeakHashMap<Object, PadViewState> VIEW_STATES = new WeakHashMap<>();

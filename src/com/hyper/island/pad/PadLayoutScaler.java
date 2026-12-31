@@ -2,13 +2,24 @@ package com.hyper.island.pad;
 
 import android.content.Context;
 import android.content.res.Resources;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
+import android.graphics.Rect;
+import android.graphics.Shader;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -180,9 +191,16 @@ final class PadLayoutScaler {
             if (changed) {
                 v.setPaddingRelative(ps, v.getPaddingTop(), pe, v.getPaddingBottom());
             }
-            if (idName.contains("text") || idName.contains("digit")) {
-                v.setHorizontalFadingEdgeEnabled(true);
-                v.setFadingEdgeLength(ReflectUtil.dp(ctx, 16.0f));
+            if ((idName.contains("text") || idName.contains("digit")) && !idName.contains("image_text")) {
+                View fadeTarget = v;
+                if (v instanceof ViewGroup && ((ViewGroup) v).getChildCount() > 0) {
+                    View firstChild = ((ViewGroup) v).getChildAt(0);
+                    if (firstChild instanceof LinearLayout) {
+                        fadeTarget = firstChild;
+                    }
+                }
+                fadeTarget.setHorizontalFadingEdgeEnabled(true);
+                fadeTarget.setFadingEdgeLength(ReflectUtil.dp(ctx, 16.0f));
             }
         }
 
@@ -276,7 +294,21 @@ final class PadLayoutScaler {
                 break;
 
             case "island_text_shade":
+                // A15's dynamic_island_shade is an opaque #00000000 -> #FF000000 gradient designed
+                // for a solid-black phone pill. On Pad's translucent frosted-glass capsule, case7
+                // (long text overflow) sets island_text_shade back to VISIBLE, producing an ugly
+                // vertical black strip stopping 8dp short of the capsule corner.
+                // Replace it with a true DST_OUT alpha-fade mask inside a hardware-layered text
+                // container so overflowing text dissolves smoothly into the frosted-glass background.
+                if (lp != null) {
+                    lp.width = ReflectUtil.dp(ctx, 16.0f);
+                    v.setLayoutParams(lp);
+                }
+                v.setBackground(new PadTextFadeDrawable(v));
                 v.setVisibility(View.GONE);
+                if (v.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) v.getParent()).setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                }
                 break;
 
             default:
@@ -413,6 +445,70 @@ final class PadLayoutScaler {
             return res.getResourceEntryName(id);
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    /**
+     * Erases overflowing text alpha smoothly (0 -> 100% DST_OUT) over the last 16dp without
+     * painting any opaque black pixels onto the translucent frosted-glass Pad capsule.
+     */
+    private static final class PadTextFadeDrawable extends Drawable {
+        private final View hostView;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private int cachedWidth = -1;
+        private boolean cachedFadeLeft = false;
+
+        PadTextFadeDrawable(View hostView) {
+            this.hostView = hostView;
+            paint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_OUT));
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            int w = b.width();
+            int h = b.height();
+            if (w <= 0 || h <= 0) return;
+
+            boolean fadeLeft = isAnchoredLeft();
+            if (w != cachedWidth || fadeLeft != cachedFadeLeft || paint.getShader() == null) {
+                cachedWidth = w;
+                cachedFadeLeft = fadeLeft;
+                int startColor = fadeLeft ? 0xFFFFFFFF : 0x00FFFFFF;
+                int endColor = fadeLeft ? 0x00FFFFFF : 0xFFFFFFFF;
+                paint.setShader(new LinearGradient(
+                        0f, 0f, (float) w, 0f, startColor, endColor, Shader.TileMode.CLAMP));
+            }
+            canvas.drawRect(b, paint);
+        }
+
+        private boolean isAnchoredLeft() {
+            ViewGroup.LayoutParams lp = hostView.getLayoutParams();
+            if (lp instanceof FrameLayout.LayoutParams) {
+                int abs = Gravity.getAbsoluteGravity(
+                        ((FrameLayout.LayoutParams) lp).gravity,
+                        hostView.getLayoutDirection());
+                int horiz = abs & Gravity.HORIZONTAL_GRAVITY_MASK;
+                if (horiz == Gravity.LEFT) return true;
+                if (horiz == Gravity.RIGHT) return false;
+            }
+            return ReflectUtil.isRtl(hostView.getContext());
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter colorFilter) {
+            paint.setColorFilter(colorFilter);
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
         }
     }
 }

@@ -7,6 +7,7 @@ import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
 import android.util.SparseArray;
@@ -17,6 +18,7 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -118,10 +120,14 @@ final class PluginHooks {
     private static final ThreadLocal<Object> ANIM_OVERRIDE_DELEGATE = new ThreadLocal<>();
     private static final ThreadLocal<Long> ANIM_OVERRIDE_DELAY_MS =
             ThreadLocal.withInitial(() -> 0L);
+    private static final ThreadLocal<Boolean> IN_DO_BIG_ISLAND_ANIM =
+            ThreadLocal.withInitial(() -> Boolean.FALSE);
     private static volatile Object cachedPadChangeEase = null;
     private static volatile Object cachedFastOutSlowInEase = null;
 
     private static final Set<ClassLoader> HOOKED_LOADERS =
+            Collections.newSetFromMap(new WeakHashMap<>());
+    private static final Set<View> LAYOUT_SYNCED_BIG_VIEWS =
             Collections.newSetFromMap(new WeakHashMap<>());
     private static volatile boolean resourcesHookInstalled = false;
     private static volatile Resources targetPluginResources = null;
@@ -387,10 +393,15 @@ final class PluginHooks {
             module.log(Log.ERROR, TAG, "hook getCurrentBigIslandX failed", t);
         }
 
-        // 4) doBigIslandAnim(...): keep area_cutout synced, pass padTransX for fakeView,
-        //    and DO NOT let doBigIslandAnim launch a competing 300ms cubicOut Folme on bigIslandView.TRANSLATION_X
-        //    (DynamicIslandAnimationDelegate.bigIslandScheduleUpdate owns bigIslandView.translationX on Pad,
-        //    matching A16 Pad behavior and preventing collapse/expand jitter).
+        // 4) doBigIslandAnim(...):
+        //    - Keep area_cutout synced and strip A15's hardcoded cubicOut(300L) so areaLeft/areaRight/
+        //      bigContainer animate with Folme's default spring (matching A16/OS4 and syncing 1:1 with
+        //      DynamicIslandAnimationDelegate.bigIslandChangedAnimation).
+        //    - Deduplicate A15's redundant triple updateBigIslandLayout() bursts per update
+        //      (calculateBigIslandWidth -> bigIslandChangedAnimation -> bigIslandChangedAnimation$1.onBegin).
+        //    - Never launch a competing Folme on bigIslandView.TRANSLATION_X and never snap to target
+        //      st.padTransX ahead of the width animation (eliminates Frame-0 sideways jump); instead keep
+        //      bigIslandView edge-anchored via bigIslandScheduleUpdate + OnLayoutChangeListener.
         try {
             Class<?> contentViewCls = ReflectUtil.loadClass(pluginCl, CLS_CONTENT_VIEW);
             Method doAnim = ReflectUtil.findDeclaredMethod(
@@ -405,11 +416,20 @@ final class PluginHooks {
                 if (PadIslandBridge.isContentViewPadNoPropOnce(target)) {
                     PadIslandBridge.PadViewState st = PadIslandBridge.getState(target);
                     if (st != null && st.padIslandWidth > 0) {
-                        // Keep area_cutout / fake_area_cutout strictly synced to padMarginWidth
                         Object data = ReflectUtil.getField(target, "currentIslandData");
                         PadIslandBridge.registerStateKey(st, data);
+                        int reqLeft = (Integer) chain.getArg(0);
+                        int reqRight = (Integer) chain.getArg(1);
+                        int reqTotal = (Integer) chain.getArg(2);
                         View bigContainer = (View) chain.getArg(6);
                         boolean isFake = Boolean.TRUE.equals(chain.getArg(9));
+
+                        if (isDuplicateBigIslandAnim(st, target, data, bigContainer,
+                                reqLeft, reqRight, reqTotal, isFake)) {
+                            return null;
+                        }
+
+                        // Keep area_cutout / fake_area_cutout strictly synced to padMarginWidth
                         applyCutoutWidthDirect(bigContainer, isFake, st.padMarginWidth);
 
                         Object[] args = chain.getArgs().toArray();
@@ -417,15 +437,26 @@ final class PluginHooks {
                         if (!isFake) {
                             View bigIslandView = (View) args[7];
                             args[7] = null; // prevent competing Folme(bigIslandView).to(TRANSLATION_X)
-                            if (bigIslandView != null
-                                    && ANIM_OVERRIDE_MODE.get() == ANIM_MODE_NONE
-                                    && !isExpandedState(target)
-                                    && !isAnimatorRunning(target)) {
-                                cancelViewFolme(pluginCl, bigIslandView);
-                                bigIslandView.setTranslationX((float) st.padTransX);
+                            if (bigIslandView != null) {
+                                ensureBigIslandLayoutSync(bigIslandView, target);
+                                if (ANIM_OVERRIDE_MODE.get() == ANIM_MODE_NONE
+                                        && !isExpandedState(target)) {
+                                    cancelViewFolme(pluginCl, bigIslandView);
+                                    Object delegate = ReflectUtil.getField(target, "animatorDelegate");
+                                    if (!syncViewTranslationToClipCenter(delegate, true)
+                                            && !isAnimatorRunning(target)) {
+                                        bigIslandView.setTranslationX((float) st.padTransX);
+                                    }
+                                }
                             }
                         }
-                        return chain.proceed(args);
+                        boolean prevInDoAnim = Boolean.TRUE.equals(IN_DO_BIG_ISLAND_ANIM.get());
+                        IN_DO_BIG_ISLAND_ANIM.set(Boolean.TRUE);
+                        try {
+                            return chain.proceed(args);
+                        } finally {
+                            IN_DO_BIG_ISLAND_ANIM.set(prevInDoAnim);
+                        }
                     }
                 }
                 return chain.proceed();
@@ -893,6 +924,7 @@ final class PluginHooks {
             // Vertically centered inside tablet status bar (A16 L820)
             marginTop = Math.max(((sbH + dateMarginTop) - targetHeight) / 2, miniY);
         }
+        int prevMarginTop = ReflectUtil.getIntField(self, "islandViewMarginTop", -1);
         ReflectUtil.setField(self, "islandViewMarginTop", marginTop);
 
         int baseExpandedY = (sbH > marginTop + targetHeight)
@@ -929,7 +961,10 @@ final class PluginHooks {
         st.padHeight = targetHeight;
         st.padNoPropOnce = padNoPropOnce;
 
-        ReflectUtil.invoke(self, "updateMarginTop");
+        if (marginTop != prevMarginTop || marginTop != st.lastAppliedMarginTop) {
+            st.lastAppliedMarginTop = marginTop;
+            ReflectUtil.invoke(self, "updateMarginTop");
+        }
     }
 
     private static void hookContentAndFakeViews(XposedModule module, ClassLoader pluginCl) {
@@ -1716,6 +1751,15 @@ final class PluginHooks {
             Class<?> floatPropCls = ReflectUtil.loadClass(pluginCl, CLS_FLOAT_PROP);
             Class<?> easeCls = ReflectUtil.loadClass(pluginCl, CLS_EASE_STYLE);
             Method setEase = ReflectUtil.findDeclaredMethod(pluginCl, CLS_ANIM_CONFIG, "setEase", easeCls);
+            // Inside doBigIslandAnim on Pad, drop A15's hardcoded FolmeEase.cubicOut(300L) so
+            // areaLeft/areaRight/bigContainer inherit Folme's default spring (matching A16/OS4 and
+            // synchronizing 1:1 with DynamicIslandAnimationDelegate.bigIslandChangedAnimation).
+            module.hook(setEase).intercept(chain -> {
+                if (Boolean.TRUE.equals(IN_DO_BIG_ISLAND_ANIM.get())) {
+                    return chain.getThisObject();
+                }
+                return chain.proceed();
+            });
 
             Method setSpec4 = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_ANIM_CONFIG, "setSpecial",
@@ -2031,30 +2075,120 @@ final class PluginHooks {
         }
     }
 
-    private static void syncViewTranslationToClipCenter(Object delegate, boolean forBigIsland) {
+    private static boolean isDuplicateBigIslandAnim(PadIslandBridge.PadViewState st,
+                                                    Object target, Object data, View bigContainer,
+                                                    int leftW, int rightW, int totalW, boolean isFake) {
+        long now = SystemClock.uptimeMillis();
+        boolean canDedupe = ANIM_OVERRIDE_MODE.get() == ANIM_MODE_NONE
+                && !isExpandedState(target)
+                && !isLastStateExpanded(target);
+        if (isFake) {
+            Object prevData = st.lastFakeAnimData != null ? st.lastFakeAnimData.get() : null;
+            View prevContainer = st.lastFakeAnimContainer != null ? st.lastFakeAnimContainer.get() : null;
+            boolean dup = canDedupe
+                    && (now - st.lastFakeAnimTimeMs < 250L)
+                    && prevData == data
+                    && prevContainer == bigContainer
+                    && st.lastFakeAnimLeft == leftW
+                    && st.lastFakeAnimRight == rightW
+                    && st.lastFakeAnimTotal == totalW
+                    && st.lastFakeAnimMargin == st.padMarginWidth
+                    && st.lastFakeAnimTransX == st.padTransX;
+            if (dup) return true;
+            st.lastFakeAnimTimeMs = now;
+            st.lastFakeAnimData = data != null ? new WeakReference<>(data) : null;
+            st.lastFakeAnimContainer = bigContainer != null ? new WeakReference<>(bigContainer) : null;
+            st.lastFakeAnimLeft = leftW;
+            st.lastFakeAnimRight = rightW;
+            st.lastFakeAnimTotal = totalW;
+            st.lastFakeAnimMargin = st.padMarginWidth;
+            st.lastFakeAnimTransX = st.padTransX;
+            return false;
+        }
+        Object prevData = st.lastRealAnimData != null ? st.lastRealAnimData.get() : null;
+        View prevContainer = st.lastRealAnimContainer != null ? st.lastRealAnimContainer.get() : null;
+        boolean dup = canDedupe
+                && (now - st.lastRealAnimTimeMs < 250L)
+                && prevData == data
+                && prevContainer == bigContainer
+                && st.lastRealAnimLeft == leftW
+                && st.lastRealAnimRight == rightW
+                && st.lastRealAnimTotal == totalW
+                && st.lastRealAnimMargin == st.padMarginWidth
+                && st.lastRealAnimTransX == st.padTransX;
+        if (dup) return true;
+        st.lastRealAnimTimeMs = now;
+        st.lastRealAnimData = data != null ? new WeakReference<>(data) : null;
+        st.lastRealAnimContainer = bigContainer != null ? new WeakReference<>(bigContainer) : null;
+        st.lastRealAnimLeft = leftW;
+        st.lastRealAnimRight = rightW;
+        st.lastRealAnimTotal = totalW;
+        st.lastRealAnimMargin = st.padMarginWidth;
+        st.lastRealAnimTransX = st.padTransX;
+        return false;
+    }
+
+    private static void ensureBigIslandLayoutSync(View bigIslandView, Object contentView) {
+        if (bigIslandView == null || contentView == null) return;
+        if (LAYOUT_SYNCED_BIG_VIEWS.add(bigIslandView)) {
+            final WeakReference<Object> contentRef = new WeakReference<>(contentView);
+            bigIslandView.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or_, ob) -> {
+                if (l == ol && r == or_) return;
+                Object cv = contentRef.get();
+                if (cv == null || !PadIslandBridge.isContentViewPadNoPropOnce(cv)) return;
+                Object delegate = ReflectUtil.getField(cv, "animatorDelegate");
+                if (delegate != null) {
+                    syncViewTranslationToClipCenter(delegate, true);
+                }
+            });
+        }
+    }
+
+    private static boolean syncViewTranslationToClipCenter(Object delegate, boolean forBigIsland) {
         try {
+            if (delegate == null) return false;
             View baseView = (View) ReflectUtil.getField(delegate, "view");
-            if (baseView == null || !PadIslandBridge.isContentViewPadNoPropOnce(baseView)) return;
+            if (baseView == null || !PadIslandBridge.isContentViewPadNoPropOnce(baseView)) return false;
 
             float clipStart = ReflectUtil.getFloatField(delegate, "containerClipStartProgress", 0f);
             float clipEnd = ReflectUtil.getFloatField(delegate, "containerClipEndProgress", 0f);
-            if (clipEnd <= clipStart) return;
-
-            int viewW = baseView.getWidth();
-            float screenCenter = (viewW > 0 ? viewW : ReflectUtil.getScreenWidth(baseView.getContext())) * 0.5f;
-            float tx = ((clipStart + clipEnd) * 0.5f) - screenCenter;
+            if (clipEnd <= clipStart) return false;
 
             View target = (View) ReflectUtil.getField(baseView, forBigIsland ? "bigIslandView" : "expandedView");
-            if (target != null) {
+            if (target == null) return false;
+
+            float tx;
+            if (forBigIsland) {
+                ensureBigIslandLayoutSync(target, baseView);
+                float bigScale = ReflectUtil.getFloatField(delegate, "bigIslandScale", 1.0f);
+                boolean anchorEdge = !isExpandedState(baseView)
+                        && Math.abs(bigScale - 1.0f) < 0.002f
+                        && target.getWidth() > 0;
+                if (anchorEdge) {
+                    // Lock the pill's start edge directly to clipStart (or end edge to clipEnd in RTL)
+                    // so width changes never cause the left icon/text to drift or clip during resize.
+                    tx = ReflectUtil.isRtl(baseView.getContext())
+                            ? (clipEnd - target.getRight())
+                            : (clipStart - target.getLeft());
+                } else {
+                    int viewW = baseView.getWidth();
+                    float screenCenter = (viewW > 0 ? viewW : ReflectUtil.getScreenWidth(baseView.getContext())) * 0.5f;
+                    tx = ((clipStart + clipEnd) * 0.5f) - screenCenter;
+                }
                 target.setTranslationX(tx);
-            }
-            if (!forBigIsland) {
+            } else {
+                int viewW = baseView.getWidth();
+                float screenCenter = (viewW > 0 ? viewW : ReflectUtil.getScreenWidth(baseView.getContext())) * 0.5f;
+                tx = ((clipStart + clipEnd) * 0.5f) - screenCenter;
+                target.setTranslationX(tx);
                 View miniBar = (View) ReflectUtil.getField(baseView, "miniBar");
                 if (miniBar != null) {
                     miniBar.setTranslationX(tx);
                 }
             }
+            return true;
         } catch (Throwable ignored) {
+            return false;
         }
     }
 

@@ -89,6 +89,10 @@
    - A15 `MiuiIslandMediaController.addDynamicIslandView` 构造的媒体岛 `DynamicIslandData.extras` 携带 `miui.pkg.name`、`miui.user.id`、`miui.pending.intent`（无 `miui.sbn`），且 A15 SystemUI `DynamicIslandController.onDynamicPluginCallback("onDynamicPluginCallback_openFreeform")` 与插件 `DynamicIslandContentFakeView.startEnterAndLaunchMiniWindow()` 已原生支持经 `miui.pending.intent` 拉起小窗；但 A15 `DynamicIslandBaseContentView.canExpandedViewSlide` 显式写死了 `if (pendingIntent != null) return false` 且要求 `sbn.notification.contentIntent != null`，直接隐藏了媒体卡片的 `miniBar`。
    - 修复方式：Hook `DynamicIslandBaseContentView.canExpandedViewSlide`，对携带 `miui.pending.intent` 且无 `miui.sbn` 的媒体卡片对齐 A16 逻辑放行（保留锁屏、控制中心、应用锁、分屏、画中画、前台同包、小窗支持/黑名单与 `pendingIntent.isActivity()` 等完整校验，并在黑名单校验中正确传入 `pendingIntent`）。
    - 下拉时 A15 `DynamicIslandContentFakeView.updateOutline` 会延伸外框并移动横条，但没有 A16 的媒体背景跟随回调。`PadMediaDrag` 只在拖拽和回弹时按外框增量延伸副本的 `MusicBgView`，复位时恢复原变换、裁剪和图层。静态卡片高度及进度条间距沿用 ROM 布局，无需为拖拽预留额外空间。
+16. **胶囊动态更新时的缩放相位差、左缘漂移与长文本黑边遮罩（如实时歌词胶囊）**：
+   - A15 `DynamicIslandBaseContentView.doBigIslandAnim` 对内部 `areaLeft`/`areaRight`/`bigContainer` 的 `ViewProperty.WIDTH` 硬编码了 `FolmeEase.cubicOut(300L)`，与外框 `bigIslandChangedAnimation` 使用的 Folme 默认弹簧（`AnimConfig.sDefEase`）存在曲线相位差（A16 已改为无显式 ease 的 `new AnimConfig()`）；且 A15 单次更新会连续触发 3 次 `updateBigIslandLayout()`（`calculateBigIslandWidth` → `bigIslandChangedAnimation` → `bigIslandChangedAnimation$1.onBegin`），叠加 `bigIslandView` 居中布局与 `doBigIslandAnim` 提前写入目标 `padTransX` 会引起第 0 帧横跳与逐帧左缘漂移。
+   - A15 手机文本模板的 `id/island_text_shade` 是纯黑渐变（`#00000000 → #FF000000`），长文本溢出进入 `IslandTextViewHolder` / `IslandRightTextViewHolder` 的 `case7` 时会被重新置为 `VISIBLE`，在半透明毛玻璃平板胶囊上截出垂直黑边（A16 `*_pad.xml` 已移除该 View）。
+   - 修复方式：在 `doBigIslandAnim` 期间拦截 `AnimConfig.setEase` 对齐 A16 默认弹簧并去重 250ms 内同数据/同尺寸重复调用；纯 `BigIsland` 态（`!isExpanded && |bigIslandScale - 1| < 0.002`）改为按 `clipStart - target.getLeft()`（RTL 用 `clipEnd - right`）锁死起始边，并在 `bigIslandView` 挂 `OnLayoutChangeListener` 消除 1 帧布局滞后；将 `island_text_shade` 替换为 `16dp` 宽的 `PorterDuff.Mode.DST_OUT` 透明通道渐隐遮罩（配合父文本容器 `LAYER_TYPE_HARDWARE`），并仅对文本容器内层 `LinearLayout` 开启水平渐隐。
 
 ---
 
