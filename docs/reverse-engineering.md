@@ -72,6 +72,10 @@
 11. **打开目标 App 再退出时偶发手机侧边飞入（`appExpandedToBigIslandAnimation` / `getHiddenAnimState`）**：
    - A15 的 `appExpandedToBigIslandAnimation`（含 `miniWindowToBigIslandAnimation`）沿用手机 `APPEAR_EASE` + `FolmeEase.linear(1L)` 且未先重置 Folme 起点；当隐藏态触发 `hiddenChangedAnimation` 调用 `getHiddenAnimState()` 时，还会把岛停放到不存在的手机居中偏右 `smallIsland` 坐标，导致退出 App 返回胶囊时从侧边弹飞入位。
    - 1:1 对齐 A16 平板实现：在 `appExpandedToBigIslandAnimation(view, z)` 前先按 A16 `getMultiTopIslandAnimState` 重置起点（单岛 `1.1x / ±5%` 原地收拢淡入，有其他岛时 `0.8x` 锚点）并统一走 `SHOW_EASE` + `50ms/0ms` 延迟；同时拦截所有平板常驻岛对 `getHiddenAnimState()` 的调用改为停放到左上角锚点，杜绝手机小岛坐标泄漏。
+12. **音乐胶囊右侧波形取色与 A16 不一致且偏亮（`IslandIconViewHolder.setLottieColor`）**：
+   - A15 使用旧版 AndroidX `PaletteUtils.extractTopThreeTargetColors(bitmap)` 取色，并在 `lottieValueCallback` 中给顶部/底部叠加 `85% (0xD9)` / `70% (0xB3)` 透明度；
+   - A16 改用 `MiPalette.getMainColorHCT(bitmap)`（5-5-5 RGB 量化 + 16 盒中位切分 + HCT `chroma>=20` / `tone∈[20,80]→[10,90]→[5,95]` 三级过滤）+ `MiPalette.getPaletteColor`（顶部 `tertiary`：`hue+60, chroma=24, tone=85`；底部 `primary`：`hue, max(chroma,56), tone=70`），并在 `GradientLottieValueCallback` 中统一使用 **`60% (153 / 0x99)`** 透明度。
+   - 修复方式：复用 A15 `MiuiSystemUI` 同进程内置的 `com.google.ux.material.libmonet.hct.Hct` 在 [PadMusicWavePalette.java](../src/com/hyper/island/pad/PadMusicWavePalette.java) 纯 Java 1:1 复刻 A16 取色与 HCT 调色板公式，拦截 `IslandIconViewHolder.setLottieColor(Bitmap)` 与 `lottieValueCallback.getValue` 返回一致的 60% 透明渐变色。
 
 ---
 
@@ -100,6 +104,7 @@
 | `miui.systemui.util.CommonUtils` | 静态字段 `NOT_SUPPORT_LOTTIE = false` |
 | `miui.systemui.dynamicisland.template.IslandTemplateBuilder` & `IslandTemplateFactory` | `updateCutoutWidth` |
 | `miui.systemui.dynamicisland.module.IslandModuleViewHolderAdapter` | `createModuleViewHolder` |
+| `miui.systemui.dynamicisland.module.IslandIconViewHolder` & `$Companion$lottieValueCallback` | `setLottieColor`、`getValue`（复用 SystemUI `libmonet.hct.Hct` 复刻 A16 `MiPalette` 取色与 60% 透明度） |
 | `miui.systemui.dynamicisland.window.content.DynamicIslandBaseContentView` | `calculateBigIslandWidth`、`calculateBigIslandY`、`getCurrentBigIslandX`、`doBigIslandAnim`、`hasSmallIsland`、`updateExpandedSize`、`updateMedianLuma`、`updateShadow`、`updateDarkLightMode` |
 | `miui.systemui.dynamicisland.window.content.DynamicIslandContentView` | `updateExpandedView`、`updateExpandViewBlur` |
 | `miui.systemui.dynamicisland.window.DynamicIslandWindowView` | `measureExpandedViewHeight`、`onIslandTempHide` |

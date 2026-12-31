@@ -3,6 +3,7 @@ package com.hyper.island.pad;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.content.res.Resources;
+import android.graphics.Bitmap;
 import android.util.Log;
 import android.util.SparseArray;
 import android.view.Display;
@@ -42,6 +43,10 @@ final class PluginHooks {
             "miui.systemui.dynamicisland.template.IslandTemplateFactory";
     private static final String CLS_MODULE_ADAPTER =
             "miui.systemui.dynamicisland.module.IslandModuleViewHolderAdapter";
+    private static final String CLS_ICON_VIEW_HOLDER =
+            "miui.systemui.dynamicisland.module.IslandIconViewHolder";
+    private static final String CLS_ICON_LOTTIE_CB =
+            "miui.systemui.dynamicisland.module.IslandIconViewHolder$Companion$lottieValueCallback";
     private static final String CLS_ANIM_DELEGATE =
             "miui.systemui.dynamicisland.anim.DynamicIslandAnimationDelegate";
     private static final String CLS_SMALL_HANDLER =
@@ -117,6 +122,7 @@ final class PluginHooks {
         module.log(Log.INFO, TAG, "Installing PluginHooks into " + pluginCl);
 
         enableTabletLottie(module, pluginCl);
+        hookMusicWavePalette(module, pluginCl);
         hookTemplateBuilderAndModules(module, pluginCl);
         hookBaseContentView(module, pluginCl);
         hookContentAndFakeViews(module, pluginCl);
@@ -979,6 +985,55 @@ final class PluginHooks {
             }
         } catch (Throwable t) {
             module.log(Log.WARN, TAG, "enableTabletLottie failed", t);
+        }
+    }
+
+    /**
+     * Ports A16 IslandIconViewHolder.setLottieColor(Bitmap) + GradientLottieValueCallback:
+     * replaces A15 AndroidX Palette (85%/70% alpha) with A16 MiPalette HCT extraction
+     * ("tertiary" tone=85 + "primary" tone=70, both at 60% alpha = 0x99).
+     */
+    private static void hookMusicWavePalette(XposedModule module, ClassLoader pluginCl) {
+        try {
+            Method setLottieColor = ReflectUtil.findDeclaredMethod(
+                    pluginCl, CLS_ICON_VIEW_HOLDER, "setLottieColor", Bitmap.class);
+            module.hook(setLottieColor).intercept(chain -> {
+                Bitmap bmp = (Bitmap) chain.getArg(0);
+                if (bmp != null && PadMusicWavePalette.updateFromBitmap(bmp)) {
+                    // Mirror opaque RGBs into static fields in case any other caller reads them
+                    ReflectUtil.setStaticField(pluginCl, CLS_ICON_VIEW_HOLDER,
+                            "colorTertiary", PadMusicWavePalette.getTopRgbOpaque());
+                    ReflectUtil.setStaticField(pluginCl, CLS_ICON_VIEW_HOLDER,
+                            "colorPrimary", PadMusicWavePalette.getBottomRgbOpaque());
+                    View lottieView = (View) ReflectUtil.getField(chain.getThisObject(), "lottieView");
+                    if (lottieView != null) {
+                        lottieView.postInvalidate();
+                    }
+                    return null;
+                }
+                return chain.proceed();
+            });
+
+            Class<?> cbCls = ReflectUtil.loadClass(pluginCl, CLS_ICON_LOTTIE_CB);
+            int cbHooked = 0;
+            for (Method m : cbCls.getDeclaredMethods()) {
+                if ("getValue".equals(m.getName())
+                        && m.getParameterCount() == 1
+                        && m.getReturnType() == Integer[].class) {
+                    m.setAccessible(true);
+                    module.hook(m).intercept(chain -> {
+                        if (PadMusicWavePalette.hasExtractedColors()) {
+                            return PadMusicWavePalette.getGradientStops();
+                        }
+                        return chain.proceed();
+                    });
+                    cbHooked++;
+                }
+            }
+            module.log(Log.INFO, TAG, "hooked A16 MiPalette HCT music wave colors (cb=" + cbHooked
+                    + ", hct=" + PadMusicWavePalette.isHctAvailable() + ")");
+        } catch (Throwable t) {
+            module.log(Log.WARN, TAG, "hookMusicWavePalette failed", t);
         }
     }
 

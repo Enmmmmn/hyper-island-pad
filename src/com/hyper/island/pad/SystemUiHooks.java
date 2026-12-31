@@ -52,6 +52,7 @@ final class SystemUiHooks {
     private SystemUiHooks() {}
 
     static void install(XposedModule module, ClassLoader sysUiCl) {
+        PadIslandBridge.setSysUiClassLoader(sysUiCl);
         hookEnableIsland(module, sysUiCl);
         hookStatusBarClockTracker(module, sysUiCl);
         hookPadClockLeakGuard(module, sysUiCl);

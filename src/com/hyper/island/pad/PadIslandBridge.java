@@ -45,6 +45,7 @@ final class PadIslandBridge {
     private static volatile int padClockWidth = 0;
     private static volatile int padExpandedWidth = 0;
 
+    private static volatile ClassLoader sysUiClassLoader = null;
     private static volatile WeakReference<View> padClockViewRef = new WeakReference<>(null);
     private static volatile WeakReference<Object> stretchAnimRef = new WeakReference<>(null);
     private static volatile WeakReference<Object> activeBigIslandViewRef = new WeakReference<>(null);
@@ -154,6 +155,16 @@ final class PadIslandBridge {
 
     static View getPadClockView() {
         return padClockViewRef.get();
+    }
+
+    static void setSysUiClassLoader(ClassLoader cl) {
+        if (cl != null) {
+            sysUiClassLoader = cl;
+        }
+    }
+
+    static ClassLoader getSysUiClassLoader() {
+        return sysUiClassLoader;
     }
 
     static void setPadExpandedWidth(int widthPx) {
