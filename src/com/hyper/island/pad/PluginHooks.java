@@ -63,6 +63,8 @@ final class PluginHooks {
             "miui.systemui.dynamicisland.event.handler.BigIslandStateHandler";
     private static final String CLS_EVENT_COORDINATOR =
             "miui.systemui.dynamicisland.event.DynamicIslandEventCoordinator";
+    private static final String CLS_SWIPE_COORDINATOR =
+            "miui.systemui.dynamicisland.event.SwipeEventCoordinator";
     private static final String CLS_WINDOW_STATE =
             "miui.systemui.dynamicisland.window.DynamicIslandWindowState";
     private static final String CLS_TOUCH_INTERACTOR =
@@ -2460,6 +2462,32 @@ final class PluginHooks {
             module.log(Log.INFO, TAG, "hooked DynamicIslandWindowState");
         } catch (Throwable t) {
             module.log(Log.WARN, TAG, "hook DynamicIslandWindowState failed", t);
+        }
+
+        // 3b) SwipeEventCoordinator.handleSwipe: disable capsule horizontal drag animation on Tablet
+        //     (exact A16 !IS_TABLET guard, also covering HiddenStateHandler fallback when not dragging Expanded).
+        //     Without this, A15 ACTION_MOVE still runs BigIslandStateHandler.onSwipe -> onSwipeBigToHiddenAnimation
+        //     (shrinking/shifting/fading the pill and squashing left/right areas), and ACTION_UP returns early
+        //     without resetSwipe() when drag exceeds swipeThreshold because canSwipe() is false, leaving the
+        //     capsule permanently stuck mid-swipe.
+        try {
+            Method handleSwipe = ReflectUtil.findDeclaredMethod(
+                    pluginCl, CLS_SWIPE_COORDINATOR, "handleSwipe",
+                    float.class, float.class, boolean.class, ArrayList.class);
+            module.hook(handleSwipe).intercept(chain -> {
+                if (!Boolean.TRUE.equals(chain.getArg(2))) {
+                    return null;
+                }
+                Object expHandler = ReflectUtil.invoke(chain.getThisObject(), "getExpandedStateHandler");
+                Object curExpanded = expHandler != null ? ReflectUtil.invoke(expHandler, "getCurrent") : null;
+                if (curExpanded == null) {
+                    return null;
+                }
+                return chain.proceed();
+            });
+            module.log(Log.INFO, TAG, "hooked SwipeEventCoordinator.handleSwipe (disabled non-expanded swipe on Pad)");
+        } catch (Throwable t) {
+            module.log(Log.WARN, TAG, "hook SwipeEventCoordinator.handleSwipe failed", t);
         }
 
         // 4) DynamicIslandTouchInteractor.performLongClick: consume long-click on BigIsland (A16 L595)

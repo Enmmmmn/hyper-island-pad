@@ -93,6 +93,9 @@
    - A15 `DynamicIslandBaseContentView.doBigIslandAnim` 对内部 `areaLeft`/`areaRight`/`bigContainer` 的 `ViewProperty.WIDTH` 硬编码了 `FolmeEase.cubicOut(300L)`，与外框 `bigIslandChangedAnimation` 使用的 Folme 默认弹簧（`AnimConfig.sDefEase`）存在曲线相位差（A16 已改为无显式 ease 的 `new AnimConfig()`）；且 A15 单次更新会连续触发 3 次 `updateBigIslandLayout()`（`calculateBigIslandWidth` → `bigIslandChangedAnimation` → `bigIslandChangedAnimation$1.onBegin`），叠加 `bigIslandView` 居中布局与 `doBigIslandAnim` 提前写入目标 `padTransX` 会引起第 0 帧横跳与逐帧左缘漂移。
    - A15 手机文本模板的 `id/island_text_shade` 是纯黑渐变（`#00000000 → #FF000000`），长文本溢出进入 `IslandTextViewHolder` / `IslandRightTextViewHolder` 的 `case7` 时会被重新置为 `VISIBLE`，在半透明毛玻璃平板胶囊上截出垂直黑边（A16 `*_pad.xml` 已移除该 View）。
    - 修复方式：在 `doBigIslandAnim` 期间拦截 `AnimConfig.setEase` 对齐 A16 默认弹簧并去重 250ms 内同数据/同尺寸重复调用；纯 `BigIsland` 态（`!isExpanded && |bigIslandScale - 1| < 0.002`）改为按 `clipStart - target.getLeft()`（RTL 用 `clipEnd - right`）锁死起始边，并在 `bigIslandView` 挂 `OnLayoutChangeListener` 消除 1 帧布局滞后；将 `island_text_shade` 替换为 `16dp` 宽的 `PorterDuff.Mode.DST_OUT` 透明通道渐隐遮罩（配合父文本容器 `LAYER_TYPE_HARDWARE`），并仅对文本容器内层 `LinearLayout` 开启水平渐隐。
+17. **胶囊横向拖动出现右滑缩窄变暗并卡死在半滑态（`SwipeEventCoordinator.handleSwipe`）**：
+   - 仅 Hook `DynamicIslandWindowState.canSwipe() -> false` 只拦截松手时（`ACTION_UP`）的切岛/隐藏事件派发；A15 `SwipeEventCoordinator.handleSwipe()` 缺少 A16 新增的 `if (!CommonUtils.INSTANCE.getIS_TABLET())` 守卫，导致 `ACTION_MOVE` 仍会执行 `BigIslandStateHandler.onSwipe` → `onSwipeBigToHiddenAnimation`（把 `clipStart` 右移、`clipEnd` 左缩、左右内容区向中心挤压重叠、透明度变暗）。更糟的是，拖动超过 `swipeThreshold` 后松手时，`DynamicIslandTouchInteractor.onTouchEvent` 因 `canSwipe()` 为 `false` 直接 `return true` 而跳过 `resetSwipe()`，胶囊会一直卡在半滑右偏变暗态。
+   - 修复方式：Hook `SwipeEventCoordinator.handleSwipe(float, float, boolean, ArrayList)`，当非展开卡片滑动（`!z2 || expandedStateHandler.getCurrent() == null`）时直接返回，保留展开卡片的横向/上滑收起与下拉小窗手势，彻底屏蔽平板胶囊态的横向拖动动画。
 
 ---
 
@@ -130,6 +133,7 @@
 | `miui.systemui.controlcenter.windowview.ControlCenterExpandController` | `notifyExpandHeightChanged`、`notifyAppearanceChanged` |
 | `miui.systemui.dynamicisland.anim.DynamicIslandAnimationDelegate` | `bigIslandScheduleUpdate`、`expandedScheduleUpdate`、`containerScheduleUpdate`、`onComplete`、`setViewVisible`、`expandedChangedAnimation`、`getSupposedContainerAlpha`、`getCutoutAnimState`、`getHiddenAnimState`、`getExpandedAnimState`、`getCutoutLeft`、`getCutoutWidth`、`getCutoutTop`、`getCutoutHeight`、`getAreaLeftCollapseTransX`、`getAreaRightCollapseTransX`、`bigIslandToTempHiddenAnimation`、`expandedToTempHiddenAnimation`、`expandedToDeletedAnimation`、`expandedToDeletedNoAnimation`、`expandedToHiddenAnimation`、`initToExpandedAnimation`、`appExpandedToBigIslandAnimation`、`bigIslandToDeletedAnimation`、`bigIslandToHiddenAnimation`、`initToBigIslandAnimation`、`tempHiddenToBigIslandAnimation`、`bigIslandToExpandedAnimation`、`expandedToBigIslandAnimation` |
 | `miui.systemui.dynamicisland.event.DynamicIslandEventCoordinator` | `updateWindowHeightAnimStart`（全屏/隐藏态静默刷新防撑开窗口） |
+| `miui.systemui.dynamicisland.event.SwipeEventCoordinator` | `handleSwipe`（屏蔽平板非展开态胶囊横向拖动动画） |
 | `miuix.animation.FolmeEase` / `miuix.animation.controller.AnimState` / `miuix.animation.base.AnimConfig` / `miui.systemui.animation.FolmeKt` | `spring`、`add`、`setEase`、`setSpecial`、`getFolme`（动画曲线覆盖） |
 | `miui.systemui.dynamicisland.display.AvoidScreenBurnInHelper` | `start`、`updateViewForAvoidingScreenBurnIn`、`updateTranslationX`、`updateTranslationY`、`fadeBackground` |
 | `miui.systemui.dynamicisland.event.handler.SmallIslandStateHandler` | `handleReplacedState`、`handleFillInState` |
