@@ -166,11 +166,21 @@ final class PadIslandBridge {
     static synchronized PadViewState findStateByData(Object islandData) {
         if (islandData == null) return null;
         Object keyObj = ReflectUtil.invoke(islandData, "getKey");
+        // Prefer populated real-view states (padIslandWidth > 0): both DynamicIslandContentView
+        // and DynamicIslandContentFakeView can share the same currentIslandData reference,
+        // while only the real view runs calculatePadBigIslandWidth() and populates padMarginWidth.
+        PadViewState fallback = null;
         for (Object v : TRACKED_CONTENT_VIEWS) {
             if (v == null) continue;
             Object data = ReflectUtil.getField(v, "currentIslandData");
             if (data == islandData) {
-                return VIEW_STATES.get(v);
+                PadViewState st = VIEW_STATES.get(v);
+                if (st != null && st.padIslandWidth > 0) {
+                    return st;
+                }
+                if (fallback == null) {
+                    fallback = st;
+                }
             }
         }
         if (keyObj instanceof String) {
@@ -178,9 +188,15 @@ final class PadIslandBridge {
             if (ref != null) {
                 PadViewState byKey = ref.get();
                 if (byKey != null) {
-                    return byKey;
+                    if (byKey.padIslandWidth > 0) {
+                        return byKey;
+                    }
+                    if (fallback == null) {
+                        fallback = byKey;
+                    }
+                } else {
+                    KEY_STATES.remove(keyObj, ref);
                 }
-                KEY_STATES.remove(keyObj, ref);
             }
             for (Object v : TRACKED_CONTENT_VIEWS) {
                 if (v == null) continue;
@@ -188,12 +204,18 @@ final class PadIslandBridge {
                 if (data != null) {
                     Object dk = ReflectUtil.invoke(data, "getKey");
                     if (keyObj.equals(dk)) {
-                        return VIEW_STATES.get(v);
+                        PadViewState st = VIEW_STATES.get(v);
+                        if (st != null && st.padIslandWidth > 0) {
+                            return st;
+                        }
+                        if (fallback == null) {
+                            fallback = st;
+                        }
                     }
                 }
             }
         }
-        return null;
+        return fallback;
     }
 
     static boolean isPadNoPropOnce(Object islandData) {
