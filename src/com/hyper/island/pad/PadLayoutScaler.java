@@ -300,6 +300,14 @@ final class PadLayoutScaler {
                 // vertical black strip stopping 8dp short of the capsule corner.
                 // Replace it with a true DST_OUT alpha-fade mask inside a hardware-layered text
                 // container so overflowing text dissolves smoothly into the frosted-glass background.
+                if (v.getBackground() instanceof PadTextFadeDrawable) {
+                    int w16 = ReflectUtil.dp(ctx, 16.0f);
+                    if (lp != null && lp.width != w16) {
+                        lp.width = w16;
+                        v.setLayoutParams(lp);
+                    }
+                    break;
+                }
                 if (lp != null) {
                     lp.width = ReflectUtil.dp(ctx, 16.0f);
                     v.setLayoutParams(lp);
@@ -333,14 +341,25 @@ final class PadLayoutScaler {
     private static final int BG_MODE_NORMAL = 0;
     private static final int BG_MODE_PAD_BLUR = 1;
     private static final int BG_MODE_PAD_SOLID = 2;
-    private static final WeakHashMap<View, Integer> CONTAINER_BG_MODES = new WeakHashMap<>();
+
+    private static final class ContainerBgState {
+        final int mode;
+        final int blurRadiusPx;
+
+        ContainerBgState(int mode, int blurRadiusPx) {
+            this.mode = mode;
+            this.blurRadiusPx = blurRadiusPx;
+        }
+    }
+
+    private static final WeakHashMap<View, ContainerBgState> CONTAINER_BG_MODES = new WeakHashMap<>();
 
     /**
      * Exact port of A16 PadDynamicIslandAnimationDelegateHelper.updateBigIslandContainerBackground.
      * Applies 50dp MiBlur + blend colors on advanced-blur tablets, or translucent #A82E2E2E fallback,
      * and restores normal solid black container background when expanded or for prop==0 once-islands.
-     * Idempotent per container to prevent 1-frame MiBlur clear-and-rebuild flashes on repeated
-     * updateDarkLightMode calls (including during fullscreen immersive updates).
+     * Idempotent per container (and blur radius across DPI changes) to prevent 1-frame MiBlur
+     * clear-and-rebuild flashes on repeated updateDarkLightMode calls.
      */
     static void applyPadContainerBackground(ClassLoader pluginCl, View container, boolean padBigStyle) {
         if (container == null) return;
@@ -366,12 +385,16 @@ final class PadLayoutScaler {
                 desiredMode = BG_MODE_NORMAL;
             }
 
-            Integer prevMode;
+            int blurRadiusPx = desiredMode == BG_MODE_PAD_BLUR ? ReflectUtil.dp(ctx, 50.0f) : 0;
+
+            ContainerBgState prev;
             synchronized (CONTAINER_BG_MODES) {
-                prevMode = CONTAINER_BG_MODES.get(container);
+                prev = CONTAINER_BG_MODES.get(container);
             }
-            if (prevMode != null && prevMode == desiredMode) {
-                if (desiredMode == BG_MODE_PAD_BLUR && container.getBackground() == null) {
+            if (prev != null && prev.mode == desiredMode) {
+                if (desiredMode == BG_MODE_PAD_BLUR
+                        && prev.blurRadiusPx == blurRadiusPx
+                        && container.getBackground() == null) {
                     return;
                 }
                 if (desiredMode == BG_MODE_PAD_SOLID && container.getBackground() instanceof ColorDrawable) {
@@ -385,7 +408,7 @@ final class PadLayoutScaler {
             if (desiredMode == BG_MODE_PAD_BLUR) {
                 clearBlend.invoke(null, container);
                 setBgBlurMode.invoke(null, container, 1);
-                setBgBlurRadius.invoke(null, container, ReflectUtil.dp(ctx, 50.0f));
+                setBgBlurRadius.invoke(null, container, blurRadiusPx);
                 setViewBlurMode.invoke(null, container, 1);
                 setBlendColors.invoke(null, container, PAD_BLUR_BLEND_COLORS);
                 container.setBackground(null);
@@ -407,7 +430,7 @@ final class PadLayoutScaler {
                 container.setBackground(bg != null ? bg : new ColorDrawable(Color.BLACK));
             }
             synchronized (CONTAINER_BG_MODES) {
-                CONTAINER_BG_MODES.put(container, desiredMode);
+                CONTAINER_BG_MODES.put(container, new ContainerBgState(desiredMode, blurRadiusPx));
             }
         } catch (Throwable t) {
             Log.w(TAG, "applyPadContainerBackground fallback: " + t.getMessage());

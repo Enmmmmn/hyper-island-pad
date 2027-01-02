@@ -18,7 +18,7 @@ public class PadIslandModule extends XposedModule {
 
     @Override
     public void onPackageLoaded(XposedModuleInterface.PackageLoadedParam param) {
-        if (!TARGET_PKG.equals(param.getPackageName())) {
+        if (!param.isFirstPackage() || !TARGET_PKG.equals(param.getPackageName())) {
             return;
         }
         ClassLoader sysUiCl = param.getDefaultClassLoader();

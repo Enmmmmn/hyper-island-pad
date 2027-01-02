@@ -10,15 +10,63 @@ import android.view.View;
 import android.view.WindowManager;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.concurrent.ConcurrentHashMap;
 
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModule;
+
 final class ReflectUtil {
 
-    private static final ConcurrentHashMap<String, Field> FIELD_CACHE = new ConcurrentHashMap<>();
+    @SuppressWarnings("unused")
+    private static final Object SENTINEL_FIELD_HOLDER = null;
+    private static final Field MISSING_FIELD;
+    private static final Method MISSING_METHOD;
+
+    static {
+        try {
+            MISSING_FIELD = ReflectUtil.class.getDeclaredField("SENTINEL_FIELD_HOLDER");
+            MISSING_METHOD = ReflectUtil.class.getDeclaredMethod("sentinelMethod");
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static void sentinelMethod() {}
+
+    /**
+     * Per-Class caches via ClassValue (available on API 34+; module minSdk=35).
+     * Automatically isolates classes with identical names across reloaded plugin ClassLoaders
+     * and allows unloaded ClassLoaders to be garbage-collected without leaking.
+     */
+    private static final ClassValue<ConcurrentHashMap<String, Field>> FIELD_CACHE =
+            new ClassValue<ConcurrentHashMap<String, Field>>() {
+                @Override
+                protected ConcurrentHashMap<String, Field> computeValue(Class<?> type) {
+                    return new ConcurrentHashMap<>();
+                }
+            };
+
+    private static final ClassValue<ConcurrentHashMap<String, Method>> METHOD_CACHE =
+            new ClassValue<ConcurrentHashMap<String, Method>>() {
+                @Override
+                protected ConcurrentHashMap<String, Method> computeValue(Class<?> type) {
+                    return new ConcurrentHashMap<>();
+                }
+            };
 
     private ReflectUtil() {}
+
+    static XposedInterface.HookHandle hookProtective(XposedModule module,
+                                                     Executable executable,
+                                                     XposedInterface.Hooker hooker) {
+        return module.hook(executable)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(hooker);
+    }
 
     static Class<?> loadClass(ClassLoader cl, String name) throws ClassNotFoundException {
         return Class.forName(name, false, cl);
@@ -32,34 +80,80 @@ final class ReflectUtil {
         return m;
     }
 
+    private static String methodCacheKey(String methodName, Class<?>[] paramTypes) {
+        if (paramTypes == null || paramTypes.length == 0) {
+            return methodName + "()";
+        }
+        StringBuilder sb = new StringBuilder(methodName.length() + paramTypes.length * 24 + 2);
+        sb.append(methodName).append('(');
+        for (int i = 0; i < paramTypes.length; i++) {
+            if (i > 0) sb.append(',');
+            Class<?> pt = paramTypes[i];
+            sb.append(pt != null ? pt.getName() : "null");
+        }
+        sb.append(')');
+        return sb.toString();
+    }
+
     static Method findMethodInHierarchy(Class<?> clazz, String methodName, Class<?>... paramTypes) {
+        if (clazz == null || methodName == null) return null;
+        ConcurrentHashMap<String, Method> cache = METHOD_CACHE.get(clazz);
+        String key = methodCacheKey(methodName, paramTypes);
+        Method cached = cache.get(key);
+        if (cached != null) {
+            return cached == MISSING_METHOD ? null : cached;
+        }
         Class<?> cur = clazz;
         while (cur != null) {
             try {
                 Method m = cur.getDeclaredMethod(methodName, paramTypes);
                 m.setAccessible(true);
+                cache.put(key, m);
                 return m;
             } catch (NoSuchMethodException ignored) {
                 cur = cur.getSuperclass();
             }
         }
+        cache.put(key, MISSING_METHOD);
         return null;
     }
 
     static Method findFirstMethodByName(ClassLoader cl, String className, String methodName) throws Exception {
+        return findFirstMethodByName(cl, className, methodName, -1);
+    }
+
+    static Method findFirstMethodByName(ClassLoader cl, String className, String methodName,
+                                        int minParamCount) throws Exception {
         Class<?> clazz = loadClass(cl, className);
+        Method fallback = null;
         for (Method m : clazz.getDeclaredMethods()) {
-            if (methodName.equals(m.getName())) {
-                m.setAccessible(true);
-                return m;
+            if (!methodName.equals(m.getName())) {
+                continue;
             }
+            if (minParamCount >= 0 && m.getParameterCount() < minParamCount) {
+                continue;
+            }
+            if (m.isBridge() || m.isSynthetic()) {
+                if (fallback == null) {
+                    fallback = m;
+                }
+                continue;
+            }
+            m.setAccessible(true);
+            return m;
         }
-        throw new NoSuchMethodException(className + "#" + methodName);
+        if (fallback != null) {
+            fallback.setAccessible(true);
+            return fallback;
+        }
+        throw new NoSuchMethodException(className + "#" + methodName
+                + (minParamCount >= 0 ? "(>=" + minParamCount + ")" : ""));
     }
 
     static Constructor<?> findFirstConstructor(ClassLoader cl, String className, int paramCount) throws Exception {
         Class<?> clazz = loadClass(cl, className);
         for (Constructor<?> c : clazz.getDeclaredConstructors()) {
+            if (c.isSynthetic()) continue;
             if (c.getParameterCount() == paramCount) {
                 c.setAccessible(true);
                 return c;
@@ -69,22 +163,24 @@ final class ReflectUtil {
     }
 
     static Field findField(Class<?> clazz, String name) {
-        String key = clazz.getName() + "#" + name;
-        Field cached = FIELD_CACHE.get(key);
+        if (clazz == null || name == null) return null;
+        ConcurrentHashMap<String, Field> cache = FIELD_CACHE.get(clazz);
+        Field cached = cache.get(name);
         if (cached != null) {
-            return cached;
+            return cached == MISSING_FIELD ? null : cached;
         }
         Class<?> cur = clazz;
         while (cur != null) {
             try {
                 Field f = cur.getDeclaredField(name);
                 f.setAccessible(true);
-                FIELD_CACHE.put(key, f);
+                cache.put(name, f);
                 return f;
             } catch (NoSuchFieldException ignored) {
                 cur = cur.getSuperclass();
             }
         }
+        cache.put(name, MISSING_FIELD);
         return null;
     }
 
@@ -178,6 +274,7 @@ final class ReflectUtil {
         return ctx.getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
     }
 
+    @SuppressWarnings("deprecation")
     static int getScreenWidth(Context ctx) {
         if (ctx == null) return 0;
         try {
@@ -245,6 +342,6 @@ final class ReflectUtil {
         if (isTablet instanceof Boolean) {
             return (Boolean) isTablet;
         }
-        return true;
+        return false;
     }
 }

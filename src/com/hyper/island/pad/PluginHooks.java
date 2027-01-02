@@ -20,6 +20,7 @@ import android.widget.LinearLayout;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -131,9 +132,14 @@ final class PluginHooks {
             Collections.newSetFromMap(new WeakHashMap<>());
     private static final Set<View> LAYOUT_SYNCED_BIG_VIEWS =
             Collections.newSetFromMap(new WeakHashMap<>());
+    private static final WeakHashMap<View, Runnable> PENDING_STRETCH_REAPPLY =
+            new WeakHashMap<>();
     private static volatile boolean resourcesHookInstalled = false;
     private static volatile Resources targetPluginResources = null;
-    private static final SparseArray<Float> PAD_DIMEN_OVERRIDES_DP = new SparseArray<>();
+    private static volatile String targetPluginPkg = null;
+    private static volatile SparseArray<Float> padDimenOverridesDp = new SparseArray<>();
+    private static final Map<Resources, Boolean> PLUGIN_RESOURCES_CACHE =
+            Collections.synchronizedMap(new WeakHashMap<>());
 
     private PluginHooks() {}
 
@@ -163,68 +169,121 @@ final class PluginHooks {
 
     /**
      * Overrides runtime-queried plugin dimens (for ViewHolder text/icon math) scoped strictly
-     * to the MIUISystemUIPlugin Resources instance.
+     * to the MIUISystemUIPlugin Resources (including configuration-wrapped Resources instances).
+     * Uses an immutable volatile SparseArray snapshot to eliminate concurrent read/write races.
      */
     private static void setupPluginDimenOverrides(XposedModule module, Context pluginCtx) {
-        Resources res = pluginCtx.getResources();
-        String pkg = pluginCtx.getPackageName();
-        targetPluginResources = res;
-        PAD_DIMEN_OVERRIDES_DP.clear();
+        SparseArray<Float> overrides = new SparseArray<>(12);
+        try {
+            Resources res = pluginCtx.getResources();
+            String pkg = pluginCtx.getPackageName();
 
-        putDimenOverride(res, pkg, "big_island_min_width", PadLayoutScaler.PAD_MIN_WIDTH_DP);
-        putDimenOverride(res, pkg, "island_fixed_width", 28.0f);
-        putDimenOverride(res, pkg, "island_title_height", 16.0f);
-        putDimenOverride(res, pkg, "island_title_size", 12.0f);
-        putDimenOverride(res, pkg, "island_app_icon_size", 16.0f);
-        putDimenOverride(res, pkg, "island_big_icon_size", 18.0f);
-        putDimenOverride(res, pkg, "island_fix_icon_size", 16.0f);
-        putDimenOverride(res, pkg, "island_flash_icon_size", 26.0f);
-        putDimenOverride(res, pkg, "island_icon_margin", 1.0f);
-        putDimenOverride(res, pkg, "progress_size", 18.0f);
-        putDimenOverride(res, pkg, "text_padding", 2.0f);
-        putDimenOverride(res, pkg, "island_mini_y", PadLayoutScaler.PAD_MINI_Y_DP);
+            putDimenOverride(overrides, res, pkg, "big_island_min_width", PadLayoutScaler.PAD_MIN_WIDTH_DP);
+            putDimenOverride(overrides, res, pkg, "island_fixed_width", 28.0f);
+            putDimenOverride(overrides, res, pkg, "island_title_height", 16.0f);
+            putDimenOverride(overrides, res, pkg, "island_title_size", 12.0f);
+            putDimenOverride(overrides, res, pkg, "island_app_icon_size", 16.0f);
+            putDimenOverride(overrides, res, pkg, "island_big_icon_size", 18.0f);
+            putDimenOverride(overrides, res, pkg, "island_fix_icon_size", 16.0f);
+            putDimenOverride(overrides, res, pkg, "island_flash_icon_size", 26.0f);
+            putDimenOverride(overrides, res, pkg, "island_icon_margin", 1.0f);
+            putDimenOverride(overrides, res, pkg, "progress_size", 18.0f);
+            putDimenOverride(overrides, res, pkg, "text_padding", 2.0f);
+            putDimenOverride(overrides, res, pkg, "island_mini_y", PadLayoutScaler.PAD_MINI_Y_DP);
+
+            targetPluginPkg = pkg;
+            targetPluginResources = res;
+            PLUGIN_RESOURCES_CACHE.clear();
+            PLUGIN_RESOURCES_CACHE.put(res, Boolean.TRUE);
+            padDimenOverridesDp = overrides;
+        } catch (Throwable t) {
+            module.log(Log.ERROR, TAG, "setupPluginDimenOverrides populate failed", t);
+            return;
+        }
 
         if (resourcesHookInstalled) return;
         resourcesHookInstalled = true;
 
         try {
             Method getDimenPx = Resources.class.getDeclaredMethod("getDimensionPixelSize", int.class);
-            module.hook(getDimenPx).intercept(chain -> {
-                if (chain.getThisObject() == targetPluginResources) {
+            ReflectUtil.hookProtective(module, getDimenPx, chain -> {
+                try {
+                    SparseArray<Float> map = padDimenOverridesDp;
                     int id = (Integer) chain.getArg(0);
-                    Float dpVal = PAD_DIMEN_OVERRIDES_DP.get(id);
+                    Float dpVal = map.get(id);
                     if (dpVal != null) {
-                        Resources r = (Resources) chain.getThisObject();
-                        float px = dpVal * r.getDisplayMetrics().density;
-                        int resPx = (int) (px >= 0 ? px + 0.5f : px - 0.5f);
-                        return resPx != 0 ? resPx : (dpVal == 0f ? 0 : 1);
+                        Object self = chain.getThisObject();
+                        if (self instanceof Resources && isPluginResources((Resources) self, id)) {
+                            Resources r = (Resources) self;
+                            float px = dpVal * r.getDisplayMetrics().density;
+                            int resPx = (int) (px >= 0 ? px + 0.5f : px - 0.5f);
+                            return resPx != 0 ? resPx : (dpVal == 0f ? 0 : 1);
+                        }
                     }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
 
             Method getDimen = Resources.class.getDeclaredMethod("getDimension", int.class);
-            module.hook(getDimen).intercept(chain -> {
-                if (chain.getThisObject() == targetPluginResources) {
+            ReflectUtil.hookProtective(module, getDimen, chain -> {
+                try {
+                    SparseArray<Float> map = padDimenOverridesDp;
                     int id = (Integer) chain.getArg(0);
-                    Float dpVal = PAD_DIMEN_OVERRIDES_DP.get(id);
+                    Float dpVal = map.get(id);
                     if (dpVal != null) {
-                        Resources r = (Resources) chain.getThisObject();
-                        return dpVal * r.getDisplayMetrics().density;
+                        Object self = chain.getThisObject();
+                        if (self instanceof Resources && isPluginResources((Resources) self, id)) {
+                            Resources r = (Resources) self;
+                            return dpVal * r.getDisplayMetrics().density;
+                        }
                     }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
-            module.log(Log.INFO, TAG, "hooked plugin Resources dimen overrides (" + PAD_DIMEN_OVERRIDES_DP.size() + " entries)");
+            module.log(Log.INFO, TAG, "hooked plugin Resources dimen overrides (" + overrides.size() + " entries)");
         } catch (Throwable t) {
             module.log(Log.ERROR, TAG, "hook Resources dimens failed", t);
         }
     }
 
-    private static void putDimenOverride(Resources res, String pkg, String name, float dpVal) {
+    private static boolean isPluginResources(Resources res, int resId) {
+        if (res == null) return false;
+        if (res == targetPluginResources) return true;
+        Boolean cached = PLUGIN_RESOURCES_CACHE.get(res);
+        if (cached != null) return cached;
+        String pkg = targetPluginPkg;
+        if (pkg == null) return false;
+        boolean match = false;
+        try {
+            match = pkg.equals(res.getResourcePackageName(resId));
+        } catch (Throwable ignored) {
+        }
+        PLUGIN_RESOURCES_CACHE.put(res, match);
+        return match;
+    }
+
+    private static void putDimenOverride(SparseArray<Float> target, Resources res, String pkg,
+                                         String name, float dpVal) {
         int id = res.getIdentifier(name, "dimen", pkg);
         if (id != 0) {
-            PAD_DIMEN_OVERRIDES_DP.put(id, dpVal);
+            target.put(id, dpVal);
+        }
+    }
+
+    private static Object invokeSafe(Method method, Object receiver, Object... args) {
+        if (method == null) return null;
+        try {
+            return method.invoke(receiver, args);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getTargetException();
+            Log.w(TAG, "Reflective call " + method.getName() + " failed: "
+                    + (cause != null ? cause.getMessage() : e.getMessage()));
+            return null;
+        } catch (Throwable t) {
+            Log.w(TAG, "Reflective call " + method.getName() + " failed: " + t.getMessage());
+            return null;
         }
     }
 
@@ -232,14 +291,16 @@ final class PluginHooks {
         // 1) IslandTemplateBuilder.<init>: convert phone big_container to Pad wrap_content + weight=0
         try {
             Constructor<?> ctor = ReflectUtil.findFirstConstructor(pluginCl, CLS_TEMPLATE_BUILDER, 6);
-            module.hook(ctor).intercept(chain -> {
+            ReflectUtil.hookProtective(module, ctor, chain -> {
                 Object ret = chain.proceed();
                 try {
                     boolean bigIsland = Boolean.TRUE.equals(chain.getArg(2));
                     boolean isFake = Boolean.TRUE.equals(chain.getArg(3));
                     if (bigIsland) {
-                        View layout = (View) ReflectUtil.getField(chain.getThisObject(), "islandLayout");
-                        PadLayoutScaler.adaptBigContainer(layout, isFake);
+                        Object layoutObj = ReflectUtil.getField(chain.getThisObject(), "islandLayout");
+                        if (layoutObj instanceof View) {
+                            PadLayoutScaler.adaptBigContainer((View) layoutObj, isFake);
+                        }
                     }
                 } catch (Throwable t) {
                     module.log(Log.ERROR, TAG, "IslandTemplateBuilder adapt error", t);
@@ -254,13 +315,13 @@ final class PluginHooks {
         // 2) IslandModuleViewHolderAdapter.createModuleViewHolder: rescale phone module views to Pad sizes
         try {
             Method createVh = ReflectUtil.findFirstMethodByName(
-                    pluginCl, CLS_MODULE_ADAPTER, "createModuleViewHolder");
-            module.hook(createVh).intercept(chain -> {
+                    pluginCl, CLS_MODULE_ADAPTER, "createModuleViewHolder", 3);
+            ReflectUtil.hookProtective(module, createVh, chain -> {
                 Object ret = chain.proceed();
                 try {
-                    ViewGroup rootView = (ViewGroup) chain.getArg(2);
-                    if (rootView != null && !PadLayoutScaler.isSmallContainer(rootView)) {
-                        PadLayoutScaler.scaleModuleViewTree(rootView);
+                    Object arg2 = chain.getArg(2);
+                    if (arg2 instanceof ViewGroup && !PadLayoutScaler.isSmallContainer((ViewGroup) arg2)) {
+                        PadLayoutScaler.scaleModuleViewTree((ViewGroup) arg2);
                     }
                 } catch (Throwable t) {
                     module.log(Log.ERROR, TAG, "createModuleViewHolder scale error", t);
@@ -279,13 +340,16 @@ final class PluginHooks {
             Method updateCutout = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_TEMPLATE_FACTORY, "updateCutoutWidth",
                     dataCls, int.class, boolean.class);
-            module.hook(updateCutout).intercept(chain -> {
-                Object data = chain.getArg(0);
-                if (PadIslandBridge.isPadNoPropOnce(data)) {
-                    PadIslandBridge.PadViewState st = PadIslandBridge.findStateByData(data);
-                    if (st != null && st.padMarginWidth >= 0 && st.padIslandWidth > 0) {
-                        return chain.proceed(new Object[]{data, st.padMarginWidth, chain.getArg(2)});
+            ReflectUtil.hookProtective(module, updateCutout, chain -> {
+                try {
+                    Object data = chain.getArg(0);
+                    if (PadIslandBridge.isPadNoPropOnce(data)) {
+                        PadIslandBridge.PadViewState st = PadIslandBridge.findStateByData(data);
+                        if (st != null && st.padMarginWidth >= 0 && st.padIslandWidth > 0) {
+                            return chain.proceed(new Object[]{data, st.padMarginWidth, chain.getArg(2)});
+                        }
                     }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -298,11 +362,14 @@ final class PluginHooks {
         try {
             Method builderCutout = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_TEMPLATE_BUILDER, "updateCutoutWidth", int.class);
-            module.hook(builderCutout).intercept(chain -> {
+            ReflectUtil.hookProtective(module, builderCutout, chain -> {
                 Object ret = chain.proceed();
-                View cutout = (View) ReflectUtil.getField(chain.getThisObject(), "cutout");
-                if (cutout != null) {
-                    cutout.requestLayout();
+                try {
+                    Object cutout = ReflectUtil.getField(chain.getThisObject(), "cutout");
+                    if (cutout instanceof View) {
+                        ((View) cutout).requestLayout();
+                    }
+                } catch (Throwable ignored) {
                 }
                 return ret;
             });
@@ -321,13 +388,16 @@ final class PluginHooks {
             try {
                 Method getSysCur = ReflectUtil.findDeclaredMethod(
                         pluginCl, timerCls, "getTimerSystemCurrent");
-                module.hook(getSysCur).intercept(chain -> {
+                ReflectUtil.hookProtective(module, getSysCur, chain -> {
                     Object ret = chain.proceed();
-                    if (ret == null) {
-                        Object timerWhen = ReflectUtil.getField(chain.getThisObject(), "timerWhen");
-                        if (timerWhen != null) {
-                            return System.currentTimeMillis();
+                    try {
+                        if (ret == null) {
+                            Object timerWhen = ReflectUtil.getField(chain.getThisObject(), "timerWhen");
+                            if (timerWhen != null) {
+                                return System.currentTimeMillis();
+                            }
                         }
+                    } catch (Throwable ignored) {
                     }
                     return ret;
                 });
@@ -343,14 +413,18 @@ final class PluginHooks {
         try {
             Method calcWidth = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BASE_CONTENT, "calculateBigIslandWidth", View.class, View.class);
-            module.hook(calcWidth).intercept(chain -> {
-                View self = (View) chain.getThisObject();
-                Object data = ReflectUtil.getField(self, "currentIslandData");
-                if (!PadIslandBridge.isPadNoPropOnce(data)) {
-                    return chain.proceed();
+            ReflectUtil.hookProtective(module, calcWidth, chain -> {
+                try {
+                    View self = (View) chain.getThisObject();
+                    Object data = ReflectUtil.getField(self, "currentIslandData");
+                    if (PadIslandBridge.isPadNoPropOnce(data)) {
+                        calculatePadBigIslandWidth(self, (View) chain.getArg(0), (View) chain.getArg(1));
+                        return null;
+                    }
+                } catch (Throwable t) {
+                    module.log(Log.WARN, TAG, "calculatePadBigIslandWidth fallback", t);
                 }
-                calculatePadBigIslandWidth(self, (View) chain.getArg(0), (View) chain.getArg(1));
-                return null;
+                return chain.proceed();
             });
             module.log(Log.INFO, TAG, "hooked DynamicIslandBaseContentView.calculateBigIslandWidth");
         } catch (Throwable t) {
@@ -361,7 +435,7 @@ final class PluginHooks {
         try {
             Method calcY = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BASE_CONTENT, "calculateBigIslandY");
-            module.hook(calcY).intercept(chain -> {
+            ReflectUtil.hookProtective(module, calcY, chain -> {
                 Object ret = chain.proceed();
                 try {
                     applyPadBigIslandY((View) chain.getThisObject());
@@ -379,14 +453,17 @@ final class PluginHooks {
         try {
             Method getCurX = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BASE_CONTENT, "getCurrentBigIslandX", Boolean.class);
-            module.hook(getCurX).intercept(chain -> {
-                Object self = chain.getThisObject();
-                if (PadIslandBridge.isContentViewPadNoPropOnce(self)) {
-                    PadIslandBridge.PadViewState st = PadIslandBridge.getState(self);
-                    if (st != null && st.padIslandWidth > 0) {
-                        int bigX = ReflectUtil.getIntField(self, "bigIslandX", 0);
-                        return bigX + st.padTransX;
+            ReflectUtil.hookProtective(module, getCurX, chain -> {
+                try {
+                    Object self = chain.getThisObject();
+                    if (PadIslandBridge.isContentViewPadNoPropOnce(self)) {
+                        PadIslandBridge.PadViewState st = PadIslandBridge.getState(self);
+                        if (st != null && st.padIslandWidth > 0) {
+                            int bigX = ReflectUtil.getIntField(self, "bigIslandX", 0);
+                            return bigX + st.padTransX;
+                        }
                     }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -411,54 +488,66 @@ final class PluginHooks {
                     int.class, int.class, int.class, float.class,
                     FrameLayout.class, FrameLayout.class, LinearLayout.class,
                     FrameLayout.class, contentViewCls, boolean.class);
-            module.hook(doAnim).intercept(chain -> {
-                Object self = chain.getThisObject();
-                Object realView = chain.getArg(8);
-                Object target = realView != null ? realView : self;
-                if (PadIslandBridge.isContentViewPadNoPropOnce(target)) {
-                    PadIslandBridge.PadViewState st = PadIslandBridge.getState(target);
-                    if (st != null && st.padIslandWidth > 0) {
-                        Object data = ReflectUtil.getField(target, "currentIslandData");
-                        PadIslandBridge.registerStateKey(st, data);
-                        int reqLeft = (Integer) chain.getArg(0);
-                        int reqRight = (Integer) chain.getArg(1);
-                        int reqTotal = (Integer) chain.getArg(2);
-                        View bigContainer = (View) chain.getArg(6);
-                        boolean isFake = Boolean.TRUE.equals(chain.getArg(9));
+            ReflectUtil.hookProtective(module, doAnim, chain -> {
+                Object[] customArgs = null;
+                boolean enteredDoAnim = false;
+                boolean prevInDoAnim = false;
+                try {
+                    Object self = chain.getThisObject();
+                    Object realView = chain.getArg(8);
+                    Object target = realView != null ? realView : self;
+                    if (PadIslandBridge.isContentViewPadNoPropOnce(target)) {
+                        PadIslandBridge.PadViewState st = PadIslandBridge.getState(target);
+                        if (st != null && st.padIslandWidth > 0) {
+                            Object data = ReflectUtil.getField(target, "currentIslandData");
+                            PadIslandBridge.registerStateKey(st, data);
+                            int reqLeft = (Integer) chain.getArg(0);
+                            int reqRight = (Integer) chain.getArg(1);
+                            int reqTotal = (Integer) chain.getArg(2);
+                            View bigContainer = chain.getArg(6) instanceof View ? (View) chain.getArg(6) : null;
+                            boolean isFake = Boolean.TRUE.equals(chain.getArg(9));
 
-                        if (isDuplicateBigIslandAnim(st, target, data, bigContainer,
-                                reqLeft, reqRight, reqTotal, isFake)) {
-                            return null;
-                        }
+                            if (isDuplicateBigIslandAnim(st, target, data, bigContainer,
+                                    reqLeft, reqRight, reqTotal, isFake)) {
+                                return null;
+                            }
 
-                        // Keep area_cutout / fake_area_cutout strictly synced to padMarginWidth
-                        applyCutoutWidthDirect(bigContainer, isFake, st.padMarginWidth);
+                            // Keep area_cutout / fake_area_cutout strictly synced to padMarginWidth
+                            applyCutoutWidthDirect(bigContainer, isFake, st.padMarginWidth);
 
-                        Object[] args = chain.getArgs().toArray();
-                        args[3] = (float) st.padTransX;
-                        if (!isFake) {
-                            View bigIslandView = (View) args[7];
-                            args[7] = null; // prevent competing Folme(bigIslandView).to(TRANSLATION_X)
-                            if (bigIslandView != null) {
-                                ensureBigIslandLayoutSync(bigIslandView, target);
-                                if (ANIM_OVERRIDE_MODE.get() == ANIM_MODE_NONE
-                                        && !isExpandedState(target)) {
-                                    cancelViewFolme(pluginCl, bigIslandView);
-                                    Object delegate = ReflectUtil.getField(target, "animatorDelegate");
-                                    if (!syncViewTranslationToClipCenter(delegate, true)
-                                            && !isAnimatorRunning(target)) {
-                                        bigIslandView.setTranslationX((float) st.padTransX);
+                            Object[] args = chain.getArgs().toArray();
+                            args[3] = (float) st.padTransX;
+                            if (!isFake) {
+                                View bigIslandView = args[7] instanceof View ? (View) args[7] : null;
+                                args[7] = null; // prevent competing Folme(bigIslandView).to(TRANSLATION_X)
+                                if (bigIslandView != null) {
+                                    ensureBigIslandLayoutSync(bigIslandView, target);
+                                    if (ANIM_OVERRIDE_MODE.get() == ANIM_MODE_NONE
+                                            && !isExpandedState(target)) {
+                                        cancelViewFolme(pluginCl, bigIslandView);
+                                        Object delegate = ReflectUtil.getField(target, "animatorDelegate");
+                                        if (!syncViewTranslationToClipCenter(delegate, true)
+                                                && !isAnimatorRunning(target)) {
+                                            bigIslandView.setTranslationX((float) st.padTransX);
+                                        }
                                     }
                                 }
                             }
+                            customArgs = args;
+                            prevInDoAnim = Boolean.TRUE.equals(IN_DO_BIG_ISLAND_ANIM.get());
+                            IN_DO_BIG_ISLAND_ANIM.set(Boolean.TRUE);
+                            enteredDoAnim = true;
                         }
-                        boolean prevInDoAnim = Boolean.TRUE.equals(IN_DO_BIG_ISLAND_ANIM.get());
-                        IN_DO_BIG_ISLAND_ANIM.set(Boolean.TRUE);
-                        try {
-                            return chain.proceed(args);
-                        } finally {
-                            IN_DO_BIG_ISLAND_ANIM.set(prevInDoAnim);
-                        }
+                    }
+                } catch (Throwable t) {
+                    module.log(Log.WARN, TAG, "doBigIslandAnim prep fallback", t);
+                    customArgs = null;
+                }
+                if (enteredDoAnim) {
+                    try {
+                        return chain.proceed(customArgs);
+                    } finally {
+                        IN_DO_BIG_ISLAND_ANIM.set(prevInDoAnim);
                     }
                 }
                 return chain.proceed();
@@ -472,7 +561,7 @@ final class PluginHooks {
         try {
             Method hasSmall = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BASE_CONTENT, "hasSmallIsland");
-            module.hook(hasSmall).intercept(chain -> Boolean.FALSE);
+            ReflectUtil.hookProtective(module, hasSmall, chain -> Boolean.FALSE);
             module.log(Log.INFO, TAG, "hooked DynamicIslandBaseContentView.hasSmallIsland");
         } catch (Throwable t) {
             module.log(Log.ERROR, TAG, "hook hasSmallIsland failed", t);
@@ -487,20 +576,25 @@ final class PluginHooks {
             Method updateExpSize = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BASE_CONTENT, "updateExpandedSize",
                     int.class, int.class, dataCls);
-            module.hook(updateExpSize).intercept(chain -> {
-                View self = (View) chain.getThisObject();
-                int padExpW = PadIslandBridge.getPadExpandedWidth(self.getContext());
-                Object ret;
-                if (padExpW > 0) {
-                    ReflectUtil.setField(self, "expandedViewMaxWidth", padExpW);
-                    Object[] args = chain.getArgs().toArray();
-                    args[0] = padExpW;
-                    ret = chain.proceed(args);
-                } else {
-                    ret = chain.proceed();
-                }
+            ReflectUtil.hookProtective(module, updateExpSize, chain -> {
+                View self = null;
+                Object[] customArgs = null;
                 try {
-                    syncMiniBarAfterExpandedSizeUpdate(self);
+                    self = (View) chain.getThisObject();
+                    int padExpW = PadIslandBridge.getPadExpandedWidth(self.getContext());
+                    if (padExpW > 0) {
+                        ReflectUtil.setField(self, "expandedViewMaxWidth", padExpW);
+                        Object[] args = chain.getArgs().toArray();
+                        args[0] = padExpW;
+                        customArgs = args;
+                    }
+                } catch (Throwable ignored) {
+                }
+                Object ret = customArgs != null ? chain.proceed(customArgs) : chain.proceed();
+                try {
+                    if (self != null) {
+                        syncMiniBarAfterExpandedSizeUpdate(self);
+                    }
                 } catch (Throwable ignored) {
                 }
                 return ret;
@@ -513,29 +607,36 @@ final class PluginHooks {
         // 7) updateDarkLightMode: Pad translucent blur pill background on BigIsland/Deleted/Hidden
         try {
             Method updateDarkLight = ReflectUtil.findFirstMethodByName(
-                    pluginCl, CLS_BASE_CONTENT, "updateDarkLightMode");
-            module.hook(updateDarkLight).intercept(chain -> {
+                    pluginCl, CLS_BASE_CONTENT, "updateDarkLightMode", 3);
+            ReflectUtil.hookProtective(module, updateDarkLight, chain -> {
                 Object self = chain.getThisObject();
-                Object state = chain.getArg(0);
-                boolean isPadNoOnce = PadIslandBridge.isContentViewPadNoPropOnce(self);
-                boolean isBigOrHidden = isBigOrDeletedOrHidden(state);
-                boolean usePadPillBg = isPadNoOnce && isBigOrHidden;
-
-                Object[] args = chain.getArgs().toArray();
-                if (usePadPillBg) {
-                    args[2] = Boolean.TRUE; // use dynamic_island_background_island on backgroundView
-                    if (args.length > 3 && PadIslandBridge.isContentViewTempHidden(self)) {
-                        // Do not animate backgroundView drawable alpha back to 1.0 while temp-hidden
-                        args[3] = Boolean.TRUE;
-                    }
-                }
-                Object ret = chain.proceed(args);
+                boolean usePadPillBg = false;
+                Object[] customArgs = null;
                 try {
-                    View container = (View) ReflectUtil.getField(self, "container");
-                    if (container == null) {
-                        container = (View) ReflectUtil.getField(self, "fakeContainer");
+                    Object state = chain.getArg(0);
+                    boolean isPadNoOnce = PadIslandBridge.isContentViewPadNoPropOnce(self);
+                    boolean isBigOrHidden = isBigOrDeletedOrHidden(state);
+                    usePadPillBg = isPadNoOnce && isBigOrHidden;
+                    if (usePadPillBg) {
+                        Object[] args = chain.getArgs().toArray();
+                        args[2] = Boolean.TRUE; // use dynamic_island_background_island on backgroundView
+                        if (args.length > 3 && PadIslandBridge.isContentViewTempHidden(self)) {
+                            // Do not animate backgroundView drawable alpha back to 1.0 while temp-hidden
+                            args[3] = Boolean.TRUE;
+                        }
+                        customArgs = args;
                     }
-                    PadLayoutScaler.applyPadContainerBackground(pluginCl, container, usePadPillBg);
+                } catch (Throwable ignored) {
+                }
+                Object ret = customArgs != null ? chain.proceed(customArgs) : chain.proceed();
+                try {
+                    Object containerObj = ReflectUtil.getField(self, "container");
+                    if (!(containerObj instanceof View)) {
+                        containerObj = ReflectUtil.getField(self, "fakeContainer");
+                    }
+                    if (containerObj instanceof View) {
+                        PadLayoutScaler.applyPadContainerBackground(pluginCl, (View) containerObj, usePadPillBg);
+                    }
                 } catch (Throwable t) {
                     module.log(Log.WARN, TAG, "applyPadContainerBackground error", t);
                 }
@@ -550,10 +651,13 @@ final class PluginHooks {
         try {
             Method updateLuma = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BASE_CONTENT, "updateMedianLuma", float.class);
-            module.hook(updateLuma).intercept(chain -> {
-                Object self = chain.getThisObject();
-                if (PadIslandBridge.isContentViewPadNoPropOnce(self) && !isExpandedState(self)) {
-                    return null;
+            ReflectUtil.hookProtective(module, updateLuma, chain -> {
+                try {
+                    Object self = chain.getThisObject();
+                    if (PadIslandBridge.isContentViewPadNoPropOnce(self) && !isExpandedState(self)) {
+                        return null;
+                    }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -567,16 +671,16 @@ final class PluginHooks {
             Class<?> baseCls = ReflectUtil.loadClass(pluginCl, CLS_BASE_CONTENT);
             Method updateShadow = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BASE_CONTENT, "updateShadow", baseCls, int.class);
-            module.hook(updateShadow).intercept(chain -> {
-                Object self = chain.getThisObject();
-                if (PadIslandBridge.isContentViewPadNoPropOnce(self)) {
-                    if (!isExpandedState(self)) {
-                        return null;
-                    }
-                    View target = (View) chain.getArg(0);
-                    int color = (Integer) chain.getArg(1);
-                    if (target != null) {
-                        try {
+            ReflectUtil.hookProtective(module, updateShadow, chain -> {
+                try {
+                    Object self = chain.getThisObject();
+                    if (PadIslandBridge.isContentViewPadNoPropOnce(self)) {
+                        if (!isExpandedState(self)) {
+                            return null;
+                        }
+                        View target = chain.getArg(0) instanceof View ? (View) chain.getArg(0) : null;
+                        int color = (Integer) chain.getArg(1);
+                        if (target != null) {
                             Class<?> shadowCls = ReflectUtil.loadClass(pluginCl, "miuix.core.util.MiShadowUtils");
                             Method setMiShadow = shadowCls.getDeclaredMethod(
                                     "setMiShadow", View.class, int.class, float.class, float.class,
@@ -587,9 +691,9 @@ final class PluginHooks {
                                     ReflectUtil.dpFloat(ctx, PadLayoutScaler.PAD_SHADOW_RADIUS_DP),
                                     1.0f, true);
                             return null;
-                        } catch (Throwable ignored) {
                         }
                     }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -607,11 +711,14 @@ final class PluginHooks {
             Class<?> contentViewCls = ReflectUtil.loadClass(pluginCl, CLS_CONTENT_VIEW);
             Method canSlide = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BASE_CONTENT, "canExpandedViewSlide", contentViewCls);
-            module.hook(canSlide).intercept(chain -> {
-                View self = (View) chain.getThisObject();
-                Object contentView = chain.getArg(0);
-                if (isMediaCardPendingIntentIsland(self, contentView)) {
-                    return canMediaExpandedViewSlide(pluginCl, self, contentView);
+            ReflectUtil.hookProtective(module, canSlide, chain -> {
+                try {
+                    View self = (View) chain.getThisObject();
+                    Object contentView = chain.getArg(0);
+                    if (isMediaCardPendingIntentIsland(self, contentView)) {
+                        return canMediaExpandedViewSlide(pluginCl, self, contentView);
+                    }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -623,17 +730,23 @@ final class PluginHooks {
 
     private static boolean isMediaCardPendingIntentIsland(View self, Object contentView) {
         if (self == null || contentView == null) return false;
-        Object realData = ReflectUtil.getField(contentView, "currentIslandData");
-        Bundle realExtras = realData != null ? (Bundle) ReflectUtil.invoke(realData, "getExtras") : null;
-        if (realExtras == null) return false;
-        PendingIntent pendingIntent = realExtras.getParcelable("miui.pending.intent", PendingIntent.class);
-        if (pendingIntent == null) return false;
+        try {
+            Object realData = ReflectUtil.getField(contentView, "currentIslandData");
+            Object realExtrasObj = realData != null ? ReflectUtil.invoke(realData, "getExtras") : null;
+            if (!(realExtrasObj instanceof Bundle)) return false;
+            Bundle realExtras = (Bundle) realExtrasObj;
+            PendingIntent pendingIntent = realExtras.getParcelable("miui.pending.intent", PendingIntent.class);
+            if (pendingIntent == null) return false;
 
-        Object selfData = ReflectUtil.getField(self, "currentIslandData");
-        Bundle selfExtras = selfData != null ? (Bundle) ReflectUtil.invoke(selfData, "getExtras") : realExtras;
-        StatusBarNotification sbn = selfExtras != null
-                ? selfExtras.getParcelable("miui.sbn", StatusBarNotification.class) : null;
-        return sbn == null;
+            Object selfData = ReflectUtil.getField(self, "currentIslandData");
+            Object selfExtrasObj = selfData != null ? ReflectUtil.invoke(selfData, "getExtras") : null;
+            Bundle selfExtras = selfExtrasObj instanceof Bundle ? (Bundle) selfExtrasObj : realExtras;
+            StatusBarNotification sbn = selfExtras != null
+                    ? selfExtras.getParcelable("miui.sbn", StatusBarNotification.class) : null;
+            return sbn == null;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean canMediaExpandedViewSlide(ClassLoader pluginCl, View self, Object contentView) {
@@ -975,7 +1088,7 @@ final class PluginHooks {
         for (String clsName : viewClasses) {
             try {
                 Method onFinish = ReflectUtil.findDeclaredMethod(pluginCl, clsName, "onFinishInflate");
-                module.hook(onFinish).intercept(chain -> {
+                ReflectUtil.hookProtective(module, onFinish, chain -> {
                     Object ret = chain.proceed();
                     try {
                         View self = (View) chain.getThisObject();
@@ -994,7 +1107,7 @@ final class PluginHooks {
                 Class<?> dataCls = ReflectUtil.loadClass(pluginCl, CLS_ISLAND_DATA);
                 Method updateBig = ReflectUtil.findDeclaredMethod(
                         pluginCl, clsName, "updateBigIslandView", dataCls, boolean.class);
-                module.hook(updateBig).intercept(chain -> {
+                ReflectUtil.hookProtective(module, updateBig, chain -> {
                     Object ret = chain.proceed();
                     try {
                         View self = (View) chain.getThisObject();
@@ -1013,11 +1126,14 @@ final class PluginHooks {
             Class<?> dataCls = ReflectUtil.loadClass(pluginCl, CLS_ISLAND_DATA);
             Method updateExp = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_CONTENT_VIEW, "updateExpandedView", dataCls, boolean.class);
-            module.hook(updateExp).intercept(chain -> {
-                View self = (View) chain.getThisObject();
-                int padExpW = PadIslandBridge.getPadExpandedWidth(self.getContext());
-                if (padExpW > 0) {
-                    ReflectUtil.setField(self, "expandedViewMaxWidth", padExpW);
+            ReflectUtil.hookProtective(module, updateExp, chain -> {
+                try {
+                    View self = (View) chain.getThisObject();
+                    int padExpW = PadIslandBridge.getPadExpandedWidth(self.getContext());
+                    if (padExpW > 0) {
+                        ReflectUtil.setField(self, "expandedViewMaxWidth", padExpW);
+                    }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -1032,7 +1148,7 @@ final class PluginHooks {
         try {
             Method updateExpBlur = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_CONTENT_VIEW, "updateExpandViewBlur", int.class);
-            module.hook(updateExpBlur).intercept(chain -> null);
+            ReflectUtil.hookProtective(module, updateExpBlur, chain -> null);
             module.log(Log.INFO, TAG, "hooked DynamicIslandContentView.updateExpandViewBlur (disabled)");
         } catch (Throwable t) {
             module.log(Log.WARN, TAG, "hook DynamicIslandContentView.updateExpandViewBlur failed", t);
@@ -1045,20 +1161,27 @@ final class PluginHooks {
             Class<?> baseCls = ReflectUtil.loadClass(pluginCl, CLS_BASE_CONTENT);
             Method measureExp = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_WINDOW_VIEW, "measureExpandedViewHeight", baseCls);
-            module.hook(measureExp).intercept(chain -> {
-                View contentView = (View) chain.getArg(0);
-                if (contentView != null) {
-                    int padExpW = PadIslandBridge.getPadExpandedWidth(contentView.getContext());
-                    if (padExpW > 0) {
-                        ReflectUtil.setField(contentView, "expandedViewMaxWidth", padExpW);
-                        Object data = ReflectUtil.getField(contentView, "currentIslandData");
-                        if (data != null) {
-                            View inner = (View) ReflectUtil.invoke(data, "getView");
-                            if (inner != null && inner.getLayoutParams() != null) {
-                                inner.getLayoutParams().width = padExpW;
+            ReflectUtil.hookProtective(module, measureExp, chain -> {
+                try {
+                    Object arg0 = chain.getArg(0);
+                    if (arg0 instanceof View) {
+                        View contentView = (View) arg0;
+                        int padExpW = PadIslandBridge.getPadExpandedWidth(contentView.getContext());
+                        if (padExpW > 0) {
+                            ReflectUtil.setField(contentView, "expandedViewMaxWidth", padExpW);
+                            Object data = ReflectUtil.getField(contentView, "currentIslandData");
+                            if (data != null) {
+                                Object innerObj = ReflectUtil.invoke(data, "getView");
+                                if (innerObj instanceof View) {
+                                    View inner = (View) innerObj;
+                                    if (inner.getLayoutParams() != null) {
+                                        inner.getLayoutParams().width = padExpW;
+                                    }
+                                }
                             }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -1067,20 +1190,39 @@ final class PluginHooks {
             module.log(Log.WARN, TAG, "hook measureExpandedViewHeight failed", t);
         }
 
-        // 2) onIslandTempHide: re-enforce Pad date hiding when island reappears after shade closes
+        // 2) onIslandTempHide: re-enforce Pad date hiding when island reappears after shade closes,
+        //    cancelling any stale delayed reapply whenever temp-hide becomes true again.
         try {
             Method onTempHide = ReflectUtil.findFirstMethodByName(
-                    pluginCl, CLS_WINDOW_VIEW, "onIslandTempHide");
-            module.hook(onTempHide).intercept(chain -> {
+                    pluginCl, CLS_WINDOW_VIEW, "onIslandTempHide", 1);
+            ReflectUtil.hookProtective(module, onTempHide, chain -> {
                 Object ret = chain.proceed();
-                boolean hidden = Boolean.TRUE.equals(chain.getArg(0));
-                if (!hidden) {
-                    View wv = (View) chain.getThisObject();
-                    PadIslandBridge.reapplyPadStretch();
+                try {
+                    boolean hidden = Boolean.TRUE.equals(chain.getArg(0));
+                    Object thisObj = chain.getThisObject();
+                    View wv = thisObj instanceof View ? (View) thisObj : null;
                     if (wv != null) {
-                        wv.post(PadIslandBridge::reapplyPadStretch);
-                        wv.postDelayed(PadIslandBridge::reapplyPadStretch, 180L);
+                        Runnable prev = PENDING_STRETCH_REAPPLY.remove(wv);
+                        if (prev != null) {
+                            wv.removeCallbacks(prev);
+                        }
                     }
+                    if (!hidden) {
+                        if (PadIslandBridge.isLeftPadIslandActive()) {
+                            PadIslandBridge.reapplyPadStretch();
+                        }
+                        if (wv != null) {
+                            Runnable task = () -> {
+                                if (PadIslandBridge.isLeftPadIslandActive()) {
+                                    PadIslandBridge.reapplyPadStretch();
+                                }
+                            };
+                            PENDING_STRETCH_REAPPLY.put(wv, task);
+                            wv.post(task);
+                            wv.postDelayed(task, 180L);
+                        }
+                    }
+                } catch (Throwable ignored) {
                 }
                 return ret;
             });
@@ -1093,28 +1235,33 @@ final class PluginHooks {
         //    capture controller reference and merge immediate shade-drag state into notificationAppearance
         try {
             Method handleMethod = ReflectUtil.findFirstMethodByName(
-                    pluginCl, CLS_WINDOW_VIEW_CTRL, "handleDynamicIsland");
-            module.hook(handleMethod).intercept(chain -> {
-                PadIslandBridge.registerWindowViewController(chain.getThisObject());
+                    pluginCl, CLS_WINDOW_VIEW_CTRL, "handleDynamicIsland", 0);
+            ReflectUtil.hookProtective(module, handleMethod, chain -> {
+                try {
+                    PadIslandBridge.registerWindowViewController(chain.getThisObject());
+                } catch (Throwable ignored) {
+                }
                 return chain.proceed();
             });
 
             Method notifApp = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_WINDOW_VIEW_CTRL, "notificationAppearance", boolean.class);
-            module.hook(notifApp).intercept(chain -> {
-                PadIslandBridge.registerWindowViewController(chain.getThisObject());
-                boolean val = (Boolean) chain.getArg(0);
-                if (!PadIslandBridge.isDispatchingShade()) {
-                    PadIslandBridge.recordSysUiNotifAppearance(val);
-                    boolean effective = val || PadIslandBridge.isAnyPanelSwipeHidden();
-                    PadIslandBridge.recordDispatchedPanelHidden(effective);
-                    if (effective != val) {
-                        return chain.proceed(new Object[]{effective});
+            ReflectUtil.hookProtective(module, notifApp, chain -> {
+                Object[] overrideArgs = null;
+                try {
+                    PadIslandBridge.registerWindowViewController(chain.getThisObject());
+                    boolean val = (Boolean) chain.getArg(0);
+                    if (!PadIslandBridge.isDispatchingShade()) {
+                        boolean effective = PadIslandBridge.onSysUiNotifAppearance(val);
+                        if (effective != val) {
+                            overrideArgs = new Object[]{effective};
+                        }
+                    } else {
+                        PadIslandBridge.recordDispatchedPanelHidden(val);
                     }
-                } else {
-                    PadIslandBridge.recordDispatchedPanelHidden(val);
+                } catch (Throwable ignored) {
                 }
-                return chain.proceed();
+                return overrideArgs != null ? chain.proceed(overrideArgs) : chain.proceed();
             });
             module.log(Log.INFO, TAG, "hooked DynamicIslandWindowViewController panel hide sync");
         } catch (Throwable t) {
@@ -1131,7 +1278,7 @@ final class PluginHooks {
             Method notifyHeight = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_CC_EXPAND_CTRL, "notifyExpandHeightChanged",
                     float.class, float.class, boolean.class, boolean.class);
-            module.hook(notifyHeight).intercept(chain -> {
+            ReflectUtil.hookProtective(module, notifyHeight, chain -> {
                 Object ret = chain.proceed();
                 try {
                     float height = (Float) chain.getArg(0);
@@ -1148,13 +1295,11 @@ final class PluginHooks {
             Method notifyAppear = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_CC_EXPAND_CTRL, "notifyAppearanceChanged",
                     boolean.class, boolean.class);
-            module.hook(notifyAppear).intercept(chain -> {
+            ReflectUtil.hookProtective(module, notifyAppear, chain -> {
                 Object ret = chain.proceed();
                 try {
                     boolean appear = (Boolean) chain.getArg(0);
-                    if (appear) {
-                        PadIslandBridge.onControlCenterExpandHeightChanged(true);
-                    }
+                    PadIslandBridge.onControlCenterExpandHeightChanged(appear);
                 } catch (Throwable ignored) {
                 }
                 return ret;
@@ -1174,7 +1319,7 @@ final class PluginHooks {
         try {
             Method bigUpdate = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_ANIM_DELEGATE, "bigIslandScheduleUpdate");
-            module.hook(bigUpdate).intercept(chain -> {
+            ReflectUtil.hookProtective(module, bigUpdate, chain -> {
                 Object ret = chain.proceed();
                 syncViewTranslationToClipCenter(chain.getThisObject(), true);
                 return ret;
@@ -1182,7 +1327,7 @@ final class PluginHooks {
 
             Method expUpdate = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_ANIM_DELEGATE, "expandedScheduleUpdate");
-            module.hook(expUpdate).intercept(chain -> {
+            ReflectUtil.hookProtective(module, expUpdate, chain -> {
                 Object ret = chain.proceed();
                 Object delegate = chain.getThisObject();
                 syncViewTranslationToClipCenter(delegate, false);
@@ -1196,7 +1341,7 @@ final class PluginHooks {
             // while immediately restoring View.VISIBLE whenever containerAlpha rises above 0.
             Method containerUpdate = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_ANIM_DELEGATE, "containerScheduleUpdate");
-            module.hook(containerUpdate).intercept(chain -> {
+            ReflectUtil.hookProtective(module, containerUpdate, chain -> {
                 Object ret = chain.proceed();
                 try {
                     syncPadTempHiddenVisibility(chain.getThisObject(), false);
@@ -1207,10 +1352,12 @@ final class PluginHooks {
 
             Method onAnimComplete = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_ANIM_DELEGATE, "onComplete", Object.class);
-            module.hook(onAnimComplete).intercept(chain -> {
+            ReflectUtil.hookProtective(module, onAnimComplete, chain -> {
                 Object ret = chain.proceed();
                 try {
-                    syncPadTempHiddenVisibility(chain.getThisObject(), true);
+                    Object delegate = chain.getThisObject();
+                    syncPadTempHiddenVisibility(delegate, true);
+                    resetBgViewZIfElevated(delegate);
                 } catch (Throwable ignored) {
                 }
                 return ret;
@@ -1219,14 +1366,17 @@ final class PluginHooks {
             Class<?> baseContentCls = ReflectUtil.loadClass(pluginCl, CLS_BASE_CONTENT);
             Method setViewVisible = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_ANIM_DELEGATE, "setViewVisible", baseContentCls, int.class);
-            module.hook(setViewVisible).intercept(chain -> {
-                int vis = (Integer) chain.getArg(1);
-                if (vis == View.VISIBLE) {
-                    Object delegate = chain.getThisObject();
-                    Object targetView = chain.getArg(0);
-                    if (shouldSuppressTempHiddenVisible(delegate, targetView)) {
-                        return chain.proceed(new Object[]{targetView, View.INVISIBLE});
+            ReflectUtil.hookProtective(module, setViewVisible, chain -> {
+                try {
+                    int vis = (Integer) chain.getArg(1);
+                    if (vis == View.VISIBLE) {
+                        Object delegate = chain.getThisObject();
+                        Object targetView = chain.getArg(0);
+                        if (shouldSuppressTempHiddenVisible(delegate, targetView)) {
+                            return chain.proceed(new Object[]{targetView, View.INVISIBLE});
+                        }
                     }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -1234,12 +1384,16 @@ final class PluginHooks {
             Class<?> contentViewCls = ReflectUtil.loadClass(pluginCl, CLS_CONTENT_VIEW);
             Method expChanged = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_ANIM_DELEGATE, "expandedChangedAnimation", contentViewCls);
-            module.hook(expChanged).intercept(chain -> {
+            ReflectUtil.hookProtective(module, expChanged, chain -> {
                 Object delegate = chain.getThisObject();
-                Object view = chain.getArg(0);
-                if (view != null) {
-                    PadIslandBridge.PadViewState st = PadIslandBridge.getOrCreateState(view);
-                    st.expandedResizeAnimStarted = true;
+                Object view = null;
+                try {
+                    view = chain.getArg(0);
+                    if (view != null) {
+                        PadIslandBridge.PadViewState st = PadIslandBridge.getOrCreateState(view);
+                        st.expandedResizeAnimStarted = true;
+                    }
+                } catch (Throwable ignored) {
                 }
                 Object ret = chain.proceed();
                 try {
@@ -1292,13 +1446,29 @@ final class PluginHooks {
         hookPadAnimCurves(module, pluginCl);
     }
 
+    private static void resetBgViewZIfElevated(Object delegate) {
+        if (delegate == null) return;
+        Object viewObj = ReflectUtil.getField(delegate, "view");
+        if (viewObj == null) return;
+        Object bgObj = ReflectUtil.getField(viewObj, "backgroundView");
+        if (bgObj instanceof View) {
+            View bgView = (View) bgObj;
+            if (bgView.getZ() > 0f) {
+                bgView.setZ(0.0f);
+            }
+        }
+    }
+
     private static void hookZeroAreaCollapseTransX(XposedModule module, ClassLoader pluginCl, String methodName) {
         try {
             Method m = ReflectUtil.findDeclaredMethod(pluginCl, CLS_ANIM_DELEGATE, methodName);
-            module.hook(m).intercept(chain -> {
-                View baseView = (View) ReflectUtil.getField(chain.getThisObject(), "view");
-                if (baseView != null && PadIslandBridge.isContentViewPadNoPropOnce(baseView)) {
-                    return 0.0f;
+            ReflectUtil.hookProtective(module, m, chain -> {
+                try {
+                    Object viewObj = ReflectUtil.getField(chain.getThisObject(), "view");
+                    if (viewObj instanceof View && PadIslandBridge.isContentViewPadNoPropOnce(viewObj)) {
+                        return 0.0f;
+                    }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -1329,25 +1499,37 @@ final class PluginHooks {
     /**
      * Ports A16 IslandIconViewHolder.setLottieColor(Bitmap) + GradientLottieValueCallback:
      * replaces A15 AndroidX Palette (85%/70% alpha) with A16 MiPalette HCT extraction
-     * ("tertiary" tone=85 + "primary" tone=70, both at 60% alpha = 0x99).
+     * ("tertiary" tone=85 + "primary" tone=70, both at 60% alpha = 0x99), running bitmap copy
+     * and HCT computation off the UI thread to prevent track-switch jank.
      */
     private static void hookMusicWavePalette(XposedModule module, ClassLoader pluginCl) {
         try {
             Method setLottieColor = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_ICON_VIEW_HOLDER, "setLottieColor", Bitmap.class);
-            module.hook(setLottieColor).intercept(chain -> {
-                Bitmap bmp = (Bitmap) chain.getArg(0);
-                if (bmp != null && PadMusicWavePalette.updateFromBitmap(bmp)) {
-                    // Mirror opaque RGBs into static fields in case any other caller reads them
-                    ReflectUtil.setStaticField(pluginCl, CLS_ICON_VIEW_HOLDER,
-                            "colorTertiary", PadMusicWavePalette.getTopRgbOpaque());
-                    ReflectUtil.setStaticField(pluginCl, CLS_ICON_VIEW_HOLDER,
-                            "colorPrimary", PadMusicWavePalette.getBottomRgbOpaque());
-                    View lottieView = (View) ReflectUtil.getField(chain.getThisObject(), "lottieView");
-                    if (lottieView != null) {
-                        lottieView.postInvalidate();
+            ReflectUtil.hookProtective(module, setLottieColor, chain -> {
+                try {
+                    Object arg0 = chain.getArg(0);
+                    Bitmap bmp = arg0 instanceof Bitmap ? (Bitmap) arg0 : null;
+                    if (bmp == null) {
+                        PadMusicWavePalette.reset();
+                        return chain.proceed();
                     }
-                    return null;
+                    Object lottieObj = ReflectUtil.getField(chain.getThisObject(), "lottieView");
+                    final WeakReference<View> lottieRef =
+                            lottieObj instanceof View ? new WeakReference<>((View) lottieObj) : null;
+                    if (PadMusicWavePalette.updateFromBitmapAsync(bmp, res -> {
+                        ReflectUtil.setStaticField(pluginCl, CLS_ICON_VIEW_HOLDER,
+                                "colorTertiary", res.topRgbOpaque);
+                        ReflectUtil.setStaticField(pluginCl, CLS_ICON_VIEW_HOLDER,
+                                "colorPrimary", res.bottomRgbOpaque);
+                        View lv = lottieRef != null ? lottieRef.get() : null;
+                        if (lv != null) {
+                            lv.postInvalidate();
+                        }
+                    })) {
+                        return null;
+                    }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -1359,9 +1541,12 @@ final class PluginHooks {
                         && m.getParameterCount() == 1
                         && m.getReturnType() == Integer[].class) {
                     m.setAccessible(true);
-                    module.hook(m).intercept(chain -> {
-                        if (PadMusicWavePalette.hasExtractedColors()) {
-                            return PadMusicWavePalette.getGradientStops();
+                    ReflectUtil.hookProtective(module, m, chain -> {
+                        try {
+                            if (PadMusicWavePalette.hasExtractedColors()) {
+                                return PadMusicWavePalette.getGradientStops();
+                            }
+                        } catch (Throwable ignored) {
                         }
                         return chain.proceed();
                     });
@@ -1463,7 +1648,7 @@ final class PluginHooks {
             try {
                 Method supposedAlpha = ReflectUtil.findDeclaredMethod(
                         pluginCl, CLS_ANIM_DELEGATE, "getSupposedContainerAlpha");
-                module.hook(supposedAlpha).intercept(chain -> 0.0f);
+                ReflectUtil.hookProtective(module, supposedAlpha, chain -> 0.0f);
             } catch (Throwable t) {
                 module.log(Log.WARN, TAG, "hook getSupposedContainerAlpha failed", t);
             }
@@ -1480,19 +1665,32 @@ final class PluginHooks {
                         || "bigIslandToDeletedAnimation".equals(name)
                         || "bigIslandToHiddenAnimation".equals(name)) {
                     final boolean isBigToHidden = "bigIslandToHiddenAnimation".equals(name);
+                    final boolean isBigToTempHidden = "bigIslandToTempHiddenAnimation".equals(name);
+                    final boolean isBigToDeleted = "bigIslandToDeletedAnimation".equals(name);
                     m.setAccessible(true);
-                    module.hook(m).intercept(chain -> {
+                    ReflectUtil.hookProtective(module, m, chain -> {
                         Object delegate = chain.getThisObject();
                         int targetMode = ANIM_MODE_FAST_HIDE;
-                        if (isBigToHidden && delegate != null) {
-                            // Exact A16 bigIslandToHiddenAnimation (L6468): when another island is taking
-                            // over the BigIsland slot, sink/blur/fade the old island gently underneath
-                            // using PAD_BOTTOM_ISLAND_HIDDEN_EASE (spring 0.95, 0.35 = SHOW_EASE)
-                            // so the incoming island smoothly covers it instead of it vanishing abruptly.
-                            View baseView = (View) ReflectUtil.getField(delegate, "view");
-                            if (hasOtherBigIsland(delegate, baseView)) {
-                                targetMode = ANIM_MODE_OVERLAP_HIDE;
+                        try {
+                            if (delegate != null) {
+                                Object viewObj = ReflectUtil.getField(delegate, "view");
+                                if (isBigToTempHidden) {
+                                    resetBgViewZIfElevated(delegate);
+                                }
+                                if (isBigToDeleted && viewObj != null) {
+                                    PadIslandBridge.onContentViewDeleted(viewObj);
+                                }
+                                if (isBigToHidden && viewObj instanceof View) {
+                                    // Exact A16 bigIslandToHiddenAnimation (L6468): when another island is taking
+                                    // over the BigIsland slot, sink/blur/fade the old island gently underneath
+                                    // using PAD_BOTTOM_ISLAND_HIDDEN_EASE (spring 0.95, 0.35 = SHOW_EASE)
+                                    // so the incoming island smoothly covers it instead of it vanishing abruptly.
+                                    if (hasOtherBigIsland(delegate, viewObj)) {
+                                        targetMode = ANIM_MODE_OVERLAP_HIDE;
+                                    }
+                                }
                             }
+                        } catch (Throwable ignored) {
                         }
                         int prevMode = ANIM_OVERRIDE_MODE.get();
                         Object prevDel = ANIM_OVERRIDE_DELEGATE.get();
@@ -1515,14 +1713,22 @@ final class PluginHooks {
                     // Exact A16 Tablet behavior: expanded cards slide straight up off the top edge
                     // (getSlideOffAnimStatePad) on delete/tempHide and slide down from top on
                     // initToExpanded instead of flying over the visible top-left status-bar date.
+                    final boolean isExpDeleted = "expandedToDeletedAnimation".equals(name)
+                            || "expandedToDeletedNoAnimation".equals(name);
                     final int targetMode = "initToExpandedAnimation".equals(name)
                             ? ANIM_MODE_PAD_SLIDE_IN
                             : ("expandedToHiddenAnimation".equals(name)
                                     ? ANIM_MODE_PAD_EXP_TO_HIDDEN
                                     : ANIM_MODE_PAD_SLIDE_OFF);
                     m.setAccessible(true);
-                    module.hook(m).intercept(chain -> {
+                    ReflectUtil.hookProtective(module, m, chain -> {
                         Object delegate = chain.getThisObject();
+                        if (isExpDeleted && delegate != null) {
+                            try {
+                                PadIslandBridge.onContentViewDeleted(ReflectUtil.getField(delegate, "view"));
+                            } catch (Throwable ignored) {
+                            }
+                        }
                         int prevMode = ANIM_OVERRIDE_MODE.get();
                         Object prevDel = ANIM_OVERRIDE_DELEGATE.get();
                         ANIM_OVERRIDE_MODE.set(targetMode);
@@ -1542,16 +1748,24 @@ final class PluginHooks {
                     // 1.1x settle-in or 0.8x when replacing another pill) and animate with SHOW_EASE
                     // + 50ms/0ms delay instead of phone APPEAR_EASE flying in from stale/small-island X.
                     m.setAccessible(true);
-                    module.hook(m).intercept(chain -> {
+                    ReflectUtil.hookProtective(module, m, chain -> {
                         Object delegate = chain.getThisObject();
-                        View baseView = (View) ReflectUtil.getField(delegate, "view");
-                        if (baseView == null || !PadIslandBridge.isContentViewPadNoPropOnce(baseView)) {
+                        boolean padReturn = false;
+                        boolean otherBig = false;
+                        try {
+                            Object viewObj = ReflectUtil.getField(delegate, "view");
+                            if (viewObj instanceof View && PadIslandBridge.isContentViewPadNoPropOnce(viewObj)) {
+                                View baseView = (View) viewObj;
+                                otherBig = hasOtherBigIsland(delegate, baseView);
+                                ReflectUtil.invoke(baseView, "updateBigIslandLayout");
+                                resetDelegateFolmeToPadAppReturn(pluginCl, delegate, baseView, otherBig);
+                                padReturn = true;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if (!padReturn) {
                             return chain.proceed();
                         }
-                        boolean otherBig = hasOtherBigIsland(delegate, baseView);
-                        ReflectUtil.invoke(baseView, "updateBigIslandLayout");
-                        resetDelegateFolmeToPadAppReturn(pluginCl, delegate, baseView, otherBig);
-
                         int prevMode = ANIM_OVERRIDE_MODE.get();
                         Object prevDel = ANIM_OVERRIDE_DELEGATE.get();
                         long prevDelay = ANIM_OVERRIDE_DELAY_MS.get();
@@ -1572,25 +1786,33 @@ final class PluginHooks {
                         || "tempHiddenToBigIslandAnimation".equals(name)) {
                     final boolean isInitAppear = "initToBigIslandAnimation".equals(name);
                     m.setAccessible(true);
-                    module.hook(m).intercept(chain -> {
+                    ReflectUtil.hookProtective(module, m, chain -> {
                         Object delegate = chain.getThisObject();
-                        View baseView = (View) ReflectUtil.getField(delegate, "view");
-                        if (baseView == null || !PadIslandBridge.isContentViewPadNoPropOnce(baseView)) {
-                            return chain.proceed();
+                        boolean padAppear = false;
+                        try {
+                            Object viewObj = ReflectUtil.getField(delegate, "view");
+                            if (viewObj instanceof View && PadIslandBridge.isContentViewPadNoPropOnce(viewObj)) {
+                                View baseView = (View) viewObj;
+                                if (!isInitAppear) {
+                                    // If this view was previously temp-hidden from Expanded via upward
+                                    // slide-off (containerTransY < 0), or fully hidden (alpha <= 0.02, e.g.
+                                    // while clock width changed during fullscreen), reset Folme to the
+                                    // up-to-date top-left pill anchor before animating back in.
+                                    float curTransY = ReflectUtil.getFloatField(delegate, "containerTransY", 0f);
+                                    if (curTransY < -1.0f || baseView.getAlpha() <= 0.02f) {
+                                        resetDelegateFolmeToCutout(pluginCl, delegate);
+                                    }
+                                    if (!PadIslandBridge.isContentViewTempHidden(baseView)
+                                            && baseView.getVisibility() == View.INVISIBLE) {
+                                        setContentAndBgVisibility(baseView, View.VISIBLE);
+                                    }
+                                }
+                                padAppear = true;
+                            }
+                        } catch (Throwable ignored) {
                         }
-                        if (!isInitAppear) {
-                            // If this view was previously temp-hidden from Expanded via upward
-                            // slide-off (containerTransY < 0), or fully hidden (alpha <= 0.02, e.g.
-                            // while clock width changed during fullscreen), reset Folme to the
-                            // up-to-date top-left pill anchor before animating back in.
-                            float curTransY = ReflectUtil.getFloatField(delegate, "containerTransY", 0f);
-                            if (curTransY < -1.0f || baseView.getAlpha() <= 0.02f) {
-                                resetDelegateFolmeToCutout(pluginCl, delegate);
-                            }
-                            if (!PadIslandBridge.isContentViewTempHidden(baseView)
-                                    && baseView.getVisibility() == View.INVISIBLE) {
-                                setContentAndBgVisibility(baseView, View.VISIBLE);
-                            }
+                        if (!padAppear) {
+                            return chain.proceed();
                         }
                         int prevMode = ANIM_OVERRIDE_MODE.get();
                         Object prevDel = ANIM_OVERRIDE_DELEGATE.get();
@@ -1609,20 +1831,26 @@ final class PluginHooks {
                         || "expandedToBigIslandAnimation".equals(name)) {
                     final boolean isCollapseToBig = "expandedToBigIslandAnimation".equals(name);
                     m.setAccessible(true);
-                    module.hook(m).intercept(chain -> {
+                    ReflectUtil.hookProtective(module, m, chain -> {
                         Object delegate = chain.getThisObject();
-                        View baseView = (View) ReflectUtil.getField(delegate, "view");
-                        if (baseView != null) {
-                            View bigView = (View) ReflectUtil.getField(baseView, "bigIslandView");
-                            cancelViewFolme(pluginCl, bigView);
-                            if (isCollapseToBig) {
-                                // Render collapsing island above any old island sinking underneath (z=0)
-                                View bgView = (View) ReflectUtil.getField(baseView, "backgroundView");
-                                if (bgView != null) {
-                                    bgView.setZ(3.0f);
-                                    bgView.bringToFront();
+                        try {
+                            Object viewObj = ReflectUtil.getField(delegate, "view");
+                            if (viewObj instanceof View) {
+                                Object bigObj = ReflectUtil.getField(viewObj, "bigIslandView");
+                                if (bigObj instanceof View) {
+                                    cancelViewFolme(pluginCl, (View) bigObj);
+                                }
+                                if (isCollapseToBig) {
+                                    // Render collapsing island above any old island sinking underneath (z=0)
+                                    Object bgObj = ReflectUtil.getField(viewObj, "backgroundView");
+                                    if (bgObj instanceof View) {
+                                        View bgView = (View) bgObj;
+                                        bgView.setZ(3.0f);
+                                        bgView.bringToFront();
+                                    }
                                 }
                             }
+                        } catch (Throwable ignored) {
                         }
                         int prevMode = ANIM_OVERRIDE_MODE.get();
                         Object prevDel = ANIM_OVERRIDE_DELEGATE.get();
@@ -1655,20 +1883,23 @@ final class PluginHooks {
                 if (bigScaleProp != null) {
                     Method getCutoutState = ReflectUtil.findDeclaredMethod(
                             pluginCl, CLS_ANIM_DELEGATE, "getCutoutAnimState");
-                    module.hook(getCutoutState).intercept(chain -> {
-                        int mode = ANIM_OVERRIDE_MODE.get();
-                        if (mode == ANIM_MODE_PAD_SLIDE_OFF || mode == ANIM_MODE_PAD_SLIDE_IN) {
-                            Object slideOff = buildPadSlideOffAnimState(
-                                    pluginCl, chain.getThisObject(), addFloatProp);
-                            if (slideOff != null) {
-                                return slideOff;
+                    ReflectUtil.hookProtective(module, getCutoutState, chain -> {
+                        try {
+                            int mode = ANIM_OVERRIDE_MODE.get();
+                            if (mode == ANIM_MODE_PAD_SLIDE_OFF || mode == ANIM_MODE_PAD_SLIDE_IN) {
+                                Object slideOff = buildPadSlideOffAnimState(
+                                        pluginCl, chain.getThisObject(), addFloatProp);
+                                if (slideOff != null) {
+                                    return slideOff;
+                                }
                             }
+                        } catch (Throwable ignored) {
                         }
                         Object animState = chain.proceed();
                         try {
-                            View baseView = (View) ReflectUtil.getField(chain.getThisObject(), "view");
-                            if (animState != null && baseView != null
-                                    && PadIslandBridge.isContentViewPadNoPropOnce(baseView)) {
+                            Object baseObj = ReflectUtil.getField(chain.getThisObject(), "view");
+                            if (animState != null && baseObj instanceof View
+                                    && PadIslandBridge.isContentViewPadNoPropOnce(baseObj)) {
                                 addFloatProp.invoke(animState, bigScaleProp, 0.8f, new long[0]);
                             }
                         } catch (Throwable ignored) {
@@ -1678,64 +1909,68 @@ final class PluginHooks {
 
                     Method getHiddenState = ReflectUtil.findDeclaredMethod(
                             pluginCl, CLS_ANIM_DELEGATE, "getHiddenAnimState");
-                    module.hook(getHiddenState).intercept(chain -> {
-                        int mode = ANIM_OVERRIDE_MODE.get();
-                        Object delegate = chain.getThisObject();
-                        View baseView = (View) ReflectUtil.getField(delegate, "view");
-                        if (mode == ANIM_MODE_PAD_EXP_TO_HIDDEN) {
-                            if (hasOtherBigIsland(delegate, baseView)) {
-                                // Another island is taking over the top-left pill (date is hiding):
-                                // shrink underneath it at z=0 (matches A16 getHiddenAnimStatePad).
+                    ReflectUtil.hookProtective(module, getHiddenState, chain -> {
+                        try {
+                            int mode = ANIM_OVERRIDE_MODE.get();
+                            Object delegate = chain.getThisObject();
+                            Object baseObj = ReflectUtil.getField(delegate, "view");
+                            View baseView = baseObj instanceof View ? (View) baseObj : null;
+                            if (mode == ANIM_MODE_PAD_EXP_TO_HIDDEN) {
+                                if (hasOtherBigIsland(delegate, baseView)) {
+                                    // Another island is taking over the top-left pill (date is hiding):
+                                    // shrink underneath it at z=0 (matches A16 getHiddenAnimStatePad).
+                                    ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
+                                    try {
+                                        Object cutoutState = ReflectUtil.invoke(delegate, "getCutoutAnimState");
+                                        if (cutoutState != null) {
+                                            if (baseView != null) {
+                                                Object bgObj = ReflectUtil.getField(baseView, "backgroundView");
+                                                if (bgObj instanceof View) ((View) bgObj).setZ(0.0f);
+                                            }
+                                            return cutoutState;
+                                        }
+                                    } finally {
+                                        ANIM_OVERRIDE_MODE.set(ANIM_MODE_PAD_EXP_TO_HIDDEN);
+                                    }
+                                } else {
+                                    Object slideOff = buildPadSlideOffAnimState(
+                                            pluginCl, delegate, addFloatProp);
+                                    if (slideOff != null) {
+                                        return slideOff;
+                                    }
+                                }
+                            } else if (baseView != null && PadIslandBridge.isContentViewPadNoPropOnce(baseView)) {
+                                // Never park hidden Pad islands at phone center-right smallIsland coords
+                                // (e.g. hiddenChangedAnimation while target app is open).
+                                int prev = ANIM_OVERRIDE_MODE.get();
                                 ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
                                 try {
                                     Object cutoutState = ReflectUtil.invoke(delegate, "getCutoutAnimState");
                                     if (cutoutState != null) {
-                                        if (baseView != null) {
-                                            View bgView = (View) ReflectUtil.getField(baseView, "backgroundView");
-                                            if (bgView != null) bgView.setZ(0.0f);
-                                        }
+                                        Object bgObj = ReflectUtil.getField(baseView, "backgroundView");
+                                        if (bgObj instanceof View) ((View) bgObj).setZ(0.0f);
                                         return cutoutState;
                                     }
                                 } finally {
-                                    ANIM_OVERRIDE_MODE.set(ANIM_MODE_PAD_EXP_TO_HIDDEN);
-                                }
-                            } else {
-                                Object slideOff = buildPadSlideOffAnimState(
-                                        pluginCl, delegate, addFloatProp);
-                                if (slideOff != null) {
-                                    return slideOff;
+                                    ANIM_OVERRIDE_MODE.set(prev);
                                 }
                             }
-                        } else if (baseView != null && PadIslandBridge.isContentViewPadNoPropOnce(baseView)) {
-                            // Never park hidden Pad islands at phone center-right smallIsland coords
-                            // (e.g. hiddenChangedAnimation while target app is open).
-                            int prev = ANIM_OVERRIDE_MODE.get();
-                            ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
-                            try {
-                                Object cutoutState = ReflectUtil.invoke(delegate, "getCutoutAnimState");
-                                if (cutoutState != null) {
-                                    View bgView = (View) ReflectUtil.getField(baseView, "backgroundView");
-                                    if (bgView != null) bgView.setZ(0.0f);
-                                    return cutoutState;
-                                }
-                            } finally {
-                                ANIM_OVERRIDE_MODE.set(prev);
-                            }
+                        } catch (Throwable ignored) {
                         }
                         return chain.proceed();
                     });
 
                     Method getExpState = ReflectUtil.findDeclaredMethod(
                             pluginCl, CLS_ANIM_DELEGATE, "getExpandedAnimState");
-                    module.hook(getExpState).intercept(chain -> {
+                    ReflectUtil.hookProtective(module, getExpState, chain -> {
                         Object animState = chain.proceed();
                         try {
                             Object delegate = chain.getThisObject();
-                            View baseView = (View) ReflectUtil.getField(delegate, "view");
-                            if (animState != null && baseView != null
-                                    && PadIslandBridge.isContentViewPadNoPropOnce(baseView)) {
-                                int expH = ReflectUtil.getIntField(baseView, "expandedViewHeight", 0);
-                                int islH = ReflectUtil.getIntField(baseView, "islandViewHeight", 0);
+                            Object baseObj = ReflectUtil.getField(delegate, "view");
+                            if (animState != null && baseObj instanceof View
+                                    && PadIslandBridge.isContentViewPadNoPropOnce(baseObj)) {
+                                int expH = ReflectUtil.getIntField(baseObj, "expandedViewHeight", 0);
+                                int islH = ReflectUtil.getIntField(baseObj, "islandViewHeight", 0);
                                 if (expH > 0 && islH > 0) {
                                     addFloatProp.invoke(animState, bigScaleProp,
                                             ((float) expH) / ((float) islH), new long[0]);
@@ -1756,7 +1991,7 @@ final class PluginHooks {
             // Inside doBigIslandAnim on Pad, drop A15's hardcoded FolmeEase.cubicOut(300L) so
             // areaLeft/areaRight/bigContainer inherit Folme's default spring (matching A16/OS4 and
             // synchronizing 1:1 with DynamicIslandAnimationDelegate.bigIslandChangedAnimation).
-            module.hook(setEase).intercept(chain -> {
+            ReflectUtil.hookProtective(module, setEase, chain -> {
                 if (Boolean.TRUE.equals(IN_DO_BIG_ISLAND_ANIM.get())) {
                     return chain.getThisObject();
                 }
@@ -1769,82 +2004,158 @@ final class PluginHooks {
 
             Method setSpec3 = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_ANIM_CONFIG, "setSpecial", floatPropCls, easeCls, float[].class);
-            module.hook(setSpec3).intercept(chain -> {
-                int mode = ANIM_OVERRIDE_MODE.get();
-                if (mode != ANIM_MODE_NONE) {
-                    Object delegate = ANIM_OVERRIDE_DELEGATE.get();
-                    if (mode == ANIM_MODE_FAST_HIDE && delegate != null) {
-                        Object alphaEase = ReflectUtil.getField(delegate, "ALPHA_EASE");
-                        if (alphaEase != null) {
-                            try {
-                                setEase.invoke(chain.getThisObject(), alphaEase);
-                            } catch (Throwable ignored) {
+            ReflectUtil.hookProtective(module, setSpec3, chain -> {
+                try {
+                    int mode = ANIM_OVERRIDE_MODE.get();
+                    if (mode != ANIM_MODE_NONE) {
+                        Object delegate = ANIM_OVERRIDE_DELEGATE.get();
+                        if (mode == ANIM_MODE_FAST_HIDE && delegate != null) {
+                            Object alphaEase = ReflectUtil.getField(delegate, "ALPHA_EASE");
+                            if (alphaEase != null) {
+                                invokeSafe(setEase, chain.getThisObject(), alphaEase);
+                                Object[] args = chain.getArgs().toArray();
+                                args[1] = alphaEase;
+                                return chain.proceed(args);
                             }
+                        } else if (mode == ANIM_MODE_OVERLAP_HIDE && delegate != null) {
+                            Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
+                            if (showEase != null) {
+                                invokeSafe(setEase, chain.getThisObject(), showEase);
+                                Object[] args = chain.getArgs().toArray();
+                                args[1] = showEase;
+                                return chain.proceed(args);
+                            }
+                        } else if (mode == ANIM_MODE_PAD_INIT_APPEAR && delegate != null) {
+                            // Exact A16 initToBigIslandAnimation (L4506): 100ms delay with PAD_SHOW_EASE
+                            // so the date (mPadClockView) visibly blurs & fades out first before the pill appears.
+                            Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
+                            if (showEase != null) {
+                                invokeSafe(setEase, chain.getThisObject(), showEase);
+                                ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
+                                try {
+                                    Object res = invokeSafe(setSpec4, chain.getThisObject(),
+                                            chain.getArg(0), showEase, 100L, chain.getArg(2));
+                                    if (res != null) return res;
+                                } finally {
+                                    ANIM_OVERRIDE_MODE.set(mode);
+                                }
+                            }
+                        } else if (mode == ANIM_MODE_PAD_TEMP_APPEAR && delegate != null) {
+                            Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
+                            if (showEase != null) {
+                                invokeSafe(setEase, chain.getThisObject(), showEase);
+                                Object[] args = chain.getArgs().toArray();
+                                args[1] = showEase;
+                                return chain.proceed(args);
+                            }
+                        } else if (mode == ANIM_MODE_PAD_APP_RETURN && delegate != null) {
+                            // Exact A16 Tablet appExpandedToBigIslandAnimation: SHOW_EASE + 50ms (or 0ms) delay
+                            Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
+                            if (showEase != null) {
+                                invokeSafe(setEase, chain.getThisObject(), showEase);
+                                long delay = ANIM_OVERRIDE_DELAY_MS.get();
+                                ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
+                                try {
+                                    Object res = invokeSafe(setSpec4, chain.getThisObject(),
+                                            chain.getArg(0), showEase, delay, chain.getArg(2));
+                                    if (res != null) return res;
+                                } finally {
+                                    ANIM_OVERRIDE_MODE.set(mode);
+                                }
+                            }
+                        } else if ((mode == ANIM_MODE_PAD_SLIDE_OFF || mode == ANIM_MODE_PAD_EXP_TO_HIDDEN)
+                                && delegate != null) {
+                            // A15 supportShowElementAndFreeformAnim() returns false on A15 Pad launcher,
+                            // causing expandedToDeleted/TempHidden/Hidden to degrade from SHOW_EASE (0.95, 0.35)
+                            // to fast HIDDEN_EASE (1.0, 0.2). Restore A16's exact SHOW_EASE unless screen-lock.
+                            if (!isToScreenLockNoAnim(delegate)) {
+                                Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
+                                if (showEase != null) {
+                                    Object[] args = chain.getArgs().toArray();
+                                    args[1] = showEase;
+                                    return chain.proceed(args);
+                                }
+                            }
+                        } else if (mode == ANIM_MODE_PAD_SLIDE_IN && delegate != null) {
+                            // Exact A16 initToExpandedAnimation on Tablet:
+                            // CONTAINER_TRANS_Y uses EASE_FAST_OUT_SLOW_IN = bezier(0.4, 0.0, 0.2, 1.0, 250ms).
+                            // Do not clobber special eases configured for other properties.
+                            Object fastOutSlowIn = getOrCreateFastOutSlowInEase(pluginCl);
+                            Object transYProp = ReflectUtil.getStaticField(
+                                    pluginCl, CLS_ANIM_DELEGATE, "CONTAINER_TRANS_Y");
+                            if (fastOutSlowIn != null && transYProp != null) {
+                                invokeSafe(setEase, chain.getThisObject(), fastOutSlowIn);
+                                if (chain.getArg(0) == transYProp) {
+                                    Object[] args = chain.getArgs().toArray();
+                                    args[1] = fastOutSlowIn;
+                                    return chain.proceed(args);
+                                }
+                                ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
+                                try {
+                                    invokeSafe(setSpec3, chain.getThisObject(),
+                                            transYProp, fastOutSlowIn, new float[0]);
+                                } finally {
+                                    ANIM_OVERRIDE_MODE.set(mode);
+                                }
+                            }
+                        } else if (mode == ANIM_MODE_EXPAND_COLLAPSE && delegate != null) {
+                            Object inEase = chain.getArg(1);
+                            Object changeEase = ReflectUtil.getField(delegate, "CHANGE_EASE");
+                            Object hiddenEase = ReflectUtil.getField(delegate, "HIDDEN_EASE");
+                            Object replacement = null;
+                            if (inEase != null && inEase == changeEase) {
+                                replacement = getOrCreatePadChangeEase(pluginCl);
+                            } else if (inEase != null && inEase == hiddenEase) {
+                                replacement = ReflectUtil.getField(delegate, "ALPHA_EASE");
+                            }
+                            if (replacement != null) {
+                                Object[] args = chain.getArgs().toArray();
+                                args[1] = replacement;
+                                return chain.proceed(args);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                return chain.proceed();
+            });
+
+            ReflectUtil.hookProtective(module, setSpec4, chain -> {
+                try {
+                    int mode = ANIM_OVERRIDE_MODE.get();
+                    if (mode == ANIM_MODE_FAST_HIDE) {
+                        Object delegate = ANIM_OVERRIDE_DELEGATE.get();
+                        Object alphaEase = delegate != null ? ReflectUtil.getField(delegate, "ALPHA_EASE") : null;
+                        if (alphaEase != null) {
+                            invokeSafe(setEase, chain.getThisObject(), alphaEase);
                             Object[] args = chain.getArgs().toArray();
                             args[1] = alphaEase;
+                            args[2] = 0L; // eliminate phone 400ms punch-hole alpha delay
                             return chain.proceed(args);
                         }
-                    } else if (mode == ANIM_MODE_OVERLAP_HIDE && delegate != null) {
-                        Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
+                    } else if (mode == ANIM_MODE_PAD_INIT_APPEAR) {
+                        Object delegate = ANIM_OVERRIDE_DELEGATE.get();
+                        Object showEase = delegate != null ? ReflectUtil.getField(delegate, "SHOW_EASE") : null;
                         if (showEase != null) {
-                            try {
-                                setEase.invoke(chain.getThisObject(), showEase);
-                            } catch (Throwable ignored) {
-                            }
+                            invokeSafe(setEase, chain.getThisObject(), showEase);
                             Object[] args = chain.getArgs().toArray();
                             args[1] = showEase;
+                            args[2] = 100L; // match A16 L4506 100ms delay for date blur-out head start
                             return chain.proceed(args);
                         }
-                    } else if (mode == ANIM_MODE_PAD_INIT_APPEAR && delegate != null) {
-                        // Exact A16 initToBigIslandAnimation (L4506): 100ms delay with PAD_SHOW_EASE
-                        // so the date (mPadClockView) visibly blurs & fades out first before the pill appears.
-                        Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
+                    } else if (mode == ANIM_MODE_PAD_APP_RETURN) {
+                        Object delegate = ANIM_OVERRIDE_DELEGATE.get();
+                        Object showEase = delegate != null ? ReflectUtil.getField(delegate, "SHOW_EASE") : null;
                         if (showEase != null) {
-                            try {
-                                setEase.invoke(chain.getThisObject(), showEase);
-                            } catch (Throwable ignored) {
-                            }
-                            ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
-                            try {
-                                return setSpec4.invoke(chain.getThisObject(),
-                                        chain.getArg(0), showEase, 100L, chain.getArg(2));
-                            } finally {
-                                ANIM_OVERRIDE_MODE.set(mode);
-                            }
-                        }
-                    } else if (mode == ANIM_MODE_PAD_TEMP_APPEAR && delegate != null) {
-                        Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
-                        if (showEase != null) {
-                            try {
-                                setEase.invoke(chain.getThisObject(), showEase);
-                            } catch (Throwable ignored) {
-                            }
+                            invokeSafe(setEase, chain.getThisObject(), showEase);
                             Object[] args = chain.getArgs().toArray();
                             args[1] = showEase;
+                            args[2] = ANIM_OVERRIDE_DELAY_MS.get();
                             return chain.proceed(args);
                         }
-                    } else if (mode == ANIM_MODE_PAD_APP_RETURN && delegate != null) {
-                        // Exact A16 Tablet appExpandedToBigIslandAnimation: SHOW_EASE + 50ms (or 0ms) delay
-                        Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
-                        if (showEase != null) {
-                            try {
-                                setEase.invoke(chain.getThisObject(), showEase);
-                            } catch (Throwable ignored) {
-                            }
-                            long delay = ANIM_OVERRIDE_DELAY_MS.get();
-                            ANIM_OVERRIDE_MODE.set(ANIM_MODE_NONE);
-                            try {
-                                return setSpec4.invoke(chain.getThisObject(),
-                                        chain.getArg(0), showEase, delay, chain.getArg(2));
-                            } finally {
-                                ANIM_OVERRIDE_MODE.set(mode);
-                            }
-                        }
-                    } else if (mode == ANIM_MODE_PAD_SLIDE_OFF && delegate != null) {
-                        // A15 supportShowElementAndFreeformAnim() returns false on A15 Pad launcher,
-                        // causing expandedToDeleted/TempHidden to degrade from SHOW_EASE (0.95, 0.35)
-                        // to fast HIDDEN_EASE (1.0, 0.2). Restore A16's exact SHOW_EASE unless screen-lock.
-                        if (!isToScreenLockNoAnim(delegate)) {
+                    } else if (mode == ANIM_MODE_PAD_SLIDE_OFF || mode == ANIM_MODE_PAD_EXP_TO_HIDDEN) {
+                        Object delegate = ANIM_OVERRIDE_DELEGATE.get();
+                        if (delegate != null && !isToScreenLockNoAnim(delegate)) {
                             Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
                             if (showEase != null) {
                                 Object[] args = chain.getArgs().toArray();
@@ -1852,106 +2163,18 @@ final class PluginHooks {
                                 return chain.proceed(args);
                             }
                         }
-                    } else if (mode == ANIM_MODE_PAD_SLIDE_IN && delegate != null) {
-                        // Exact A16 initToExpandedAnimation on Tablet:
-                        // CONTAINER_TRANS_Y uses EASE_FAST_OUT_SLOW_IN = bezier(0.4, 0.0, 0.2, 1.0, 250ms).
-                        Object fastOutSlowIn = getOrCreateFastOutSlowInEase(pluginCl);
-                        Object transYProp = ReflectUtil.getStaticField(
-                                pluginCl, CLS_ANIM_DELEGATE, "CONTAINER_TRANS_Y");
-                        if (fastOutSlowIn != null && transYProp != null) {
-                            try {
-                                setEase.invoke(chain.getThisObject(), fastOutSlowIn);
-                            } catch (Throwable ignored) {
-                            }
-                            Object[] args = chain.getArgs().toArray();
-                            args[0] = transYProp;
-                            args[1] = fastOutSlowIn;
-                            return chain.proceed(args);
-                        }
-                    } else if (mode == ANIM_MODE_EXPAND_COLLAPSE && delegate != null) {
-                        Object inEase = chain.getArg(1);
-                        Object changeEase = ReflectUtil.getField(delegate, "CHANGE_EASE");
-                        Object hiddenEase = ReflectUtil.getField(delegate, "HIDDEN_EASE");
-                        Object replacement = null;
-                        if (inEase != null && inEase == changeEase) {
-                            replacement = getOrCreatePadChangeEase(pluginCl);
-                        } else if (inEase != null && inEase == hiddenEase) {
-                            replacement = ReflectUtil.getField(delegate, "ALPHA_EASE");
-                        }
-                        if (replacement != null) {
-                            Object[] args = chain.getArgs().toArray();
-                            args[1] = replacement;
-                            return chain.proceed(args);
-                        }
-                    }
-                }
-                return chain.proceed();
-            });
-
-            module.hook(setSpec4).intercept(chain -> {
-                int mode = ANIM_OVERRIDE_MODE.get();
-                if (mode == ANIM_MODE_FAST_HIDE) {
-                    Object delegate = ANIM_OVERRIDE_DELEGATE.get();
-                    Object alphaEase = delegate != null ? ReflectUtil.getField(delegate, "ALPHA_EASE") : null;
-                    if (alphaEase != null) {
-                        try {
-                            setEase.invoke(chain.getThisObject(), alphaEase);
-                        } catch (Throwable ignored) {
-                        }
-                        Object[] args = chain.getArgs().toArray();
-                        args[1] = alphaEase;
-                        args[2] = 0L; // eliminate phone 400ms punch-hole alpha delay
-                        return chain.proceed(args);
-                    }
-                } else if (mode == ANIM_MODE_PAD_INIT_APPEAR) {
-                    Object delegate = ANIM_OVERRIDE_DELEGATE.get();
-                    Object showEase = delegate != null ? ReflectUtil.getField(delegate, "SHOW_EASE") : null;
-                    if (showEase != null) {
-                        try {
-                            setEase.invoke(chain.getThisObject(), showEase);
-                        } catch (Throwable ignored) {
-                        }
-                        Object[] args = chain.getArgs().toArray();
-                        args[1] = showEase;
-                        args[2] = 100L; // match A16 L4506 100ms delay for date blur-out head start
-                        return chain.proceed(args);
-                    }
-                } else if (mode == ANIM_MODE_PAD_APP_RETURN) {
-                    Object delegate = ANIM_OVERRIDE_DELEGATE.get();
-                    Object showEase = delegate != null ? ReflectUtil.getField(delegate, "SHOW_EASE") : null;
-                    if (showEase != null) {
-                        try {
-                            setEase.invoke(chain.getThisObject(), showEase);
-                        } catch (Throwable ignored) {
-                        }
-                        Object[] args = chain.getArgs().toArray();
-                        args[1] = showEase;
-                        args[2] = ANIM_OVERRIDE_DELAY_MS.get();
-                        return chain.proceed(args);
-                    }
-                } else if (mode == ANIM_MODE_PAD_SLIDE_OFF) {
-                    Object delegate = ANIM_OVERRIDE_DELEGATE.get();
-                    if (delegate != null && !isToScreenLockNoAnim(delegate)) {
-                        Object showEase = ReflectUtil.getField(delegate, "SHOW_EASE");
+                    } else if (mode == ANIM_MODE_OVERLAP_HIDE || mode == ANIM_MODE_PAD_TEMP_APPEAR) {
+                        Object delegate = ANIM_OVERRIDE_DELEGATE.get();
+                        Object showEase = delegate != null ? ReflectUtil.getField(delegate, "SHOW_EASE") : null;
                         if (showEase != null) {
+                            invokeSafe(setEase, chain.getThisObject(), showEase);
                             Object[] args = chain.getArgs().toArray();
                             args[1] = showEase;
+                            args[2] = 0L; // smooth synchronized overlap / temp-show without phone delay
                             return chain.proceed(args);
                         }
                     }
-                } else if (mode == ANIM_MODE_OVERLAP_HIDE || mode == ANIM_MODE_PAD_TEMP_APPEAR) {
-                    Object delegate = ANIM_OVERRIDE_DELEGATE.get();
-                    Object showEase = delegate != null ? ReflectUtil.getField(delegate, "SHOW_EASE") : null;
-                    if (showEase != null) {
-                        try {
-                            setEase.invoke(chain.getThisObject(), showEase);
-                        } catch (Throwable ignored) {
-                        }
-                        Object[] args = chain.getArgs().toArray();
-                        args[1] = showEase;
-                        args[2] = 0L; // smooth synchronized overlap / temp-show without phone delay
-                        return chain.proceed(args);
-                    }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -2296,24 +2519,28 @@ final class PluginHooks {
                                         String methodName, int edgeIndex) {
         try {
             Method m = ReflectUtil.findDeclaredMethod(pluginCl, CLS_ANIM_DELEGATE, methodName);
-            module.hook(m).intercept(chain -> {
-                Object delegate = chain.getThisObject();
-                View baseView = (View) ReflectUtil.getField(delegate, "view");
-                if (baseView != null && PadIslandBridge.isContentViewPadNoPropOnce(baseView)) {
-                    int bigW = ReflectUtil.getIntField(baseView, "bigIslandViewWidth", 0);
-                    int bigH = ReflectUtil.getIntField(baseView, "islandViewHeight", 0);
-                    if (bigW > 0 && bigH > 0) {
-                        PadIslandBridge.PadViewState st = PadIslandBridge.getState(baseView);
-                        int bigX = ReflectUtil.getIntField(baseView, "bigIslandX", 0);
-                        int left = bigX + (st != null ? st.padTransX : 0);
-                        int top = ReflectUtil.getIntField(baseView, "islandViewMarginTop", 0);
-                        switch (edgeIndex) {
-                            case 0: return left + bigW * 0.1f;
-                            case 1: return (left + bigW) - bigW * 0.1f;
-                            case 2: return top + bigH * 0.1f;
-                            case 3: return (top + bigH) - bigH * 0.1f;
+            ReflectUtil.hookProtective(module, m, chain -> {
+                try {
+                    Object delegate = chain.getThisObject();
+                    Object viewObj = ReflectUtil.getField(delegate, "view");
+                    if (viewObj instanceof View && PadIslandBridge.isContentViewPadNoPropOnce(viewObj)) {
+                        View baseView = (View) viewObj;
+                        int bigW = ReflectUtil.getIntField(baseView, "bigIslandViewWidth", 0);
+                        int bigH = ReflectUtil.getIntField(baseView, "islandViewHeight", 0);
+                        if (bigW > 0 && bigH > 0) {
+                            PadIslandBridge.PadViewState st = PadIslandBridge.getState(baseView);
+                            int bigX = ReflectUtil.getIntField(baseView, "bigIslandX", 0);
+                            int left = bigX + (st != null ? st.padTransX : 0);
+                            int top = ReflectUtil.getIntField(baseView, "islandViewMarginTop", 0);
+                            switch (edgeIndex) {
+                                case 0: return left + bigW * 0.1f;
+                                case 1: return (left + bigW) - bigW * 0.1f;
+                                case 2: return top + bigH * 0.1f;
+                                case 3: return (top + bigH) - bigH * 0.1f;
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -2330,25 +2557,25 @@ final class PluginHooks {
         try {
             Class<?> contentViewCls = ReflectUtil.loadClass(pluginCl, CLS_CONTENT_VIEW);
             Method start = ReflectUtil.findDeclaredMethod(pluginCl, CLS_BURN_IN_HELPER, "start");
-            module.hook(start).intercept(chain -> null);
+            ReflectUtil.hookProtective(module, start, chain -> null);
 
             Method updateView = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BURN_IN_HELPER, "updateViewForAvoidingScreenBurnIn",
                     contentViewCls, int.class);
-            module.hook(updateView).intercept(chain -> null);
+            ReflectUtil.hookProtective(module, updateView, chain -> null);
 
             Method tx = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BURN_IN_HELPER, "updateTranslationX",
                     contentViewCls, boolean.class);
-            module.hook(tx).intercept(chain -> null);
+            ReflectUtil.hookProtective(module, tx, chain -> null);
 
             Method ty = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BURN_IN_HELPER, "updateTranslationY",
                     contentViewCls, boolean.class);
-            module.hook(ty).intercept(chain -> null);
+            ReflectUtil.hookProtective(module, ty, chain -> null);
 
             Method fade = ReflectUtil.findDeclaredMethod(pluginCl, CLS_BURN_IN_HELPER, "fadeBackground");
-            module.hook(fade).intercept(chain -> null);
+            ReflectUtil.hookProtective(module, fade, chain -> null);
 
             module.log(Log.INFO, TAG, "hooked AvoidScreenBurnInHelper (disabled on Pad)");
         } catch (Throwable t) {
@@ -2363,42 +2590,52 @@ final class PluginHooks {
             Method handleReplaced = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_SMALL_HANDLER, "handleReplacedState",
                     contentViewCls, ArrayList.class, Boolean.class);
-            module.hook(handleReplaced).intercept(chain -> {
-                Object self = chain.getThisObject();
-                Object view = chain.getArg(0);
-                if (view != null) {
-                    Object state = ReflectUtil.getField(view, "state");
-                    boolean tempShow = state != null
-                            && Boolean.TRUE.equals(ReflectUtil.invoke(state, "getTempShow"));
-                    if (tempShow) {
-                        return chain.proceed();
-                    }
-                    Object next = ReflectUtil.invoke(self, "getNext");
-                    if (next != null) {
-                        Method nextReplaced = ReflectUtil.findMethodInHierarchy(
-                                next.getClass(), "handleReplacedState",
-                                contentViewCls, ArrayList.class, Boolean.class);
-                        if (nextReplaced != null) {
-                            nextReplaced.invoke(next, view, chain.getArg(1), chain.getArg(2));
+            ReflectUtil.hookProtective(module, handleReplaced, chain -> {
+                try {
+                    Object self = chain.getThisObject();
+                    Object view = chain.getArg(0);
+                    if (view != null) {
+                        Object state = ReflectUtil.getField(view, "state");
+                        boolean tempShow = state != null
+                                && Boolean.TRUE.equals(ReflectUtil.invoke(state, "getTempShow"));
+                        if (tempShow) {
+                            return chain.proceed();
+                        }
+                        Object next = ReflectUtil.invoke(self, "getNext");
+                        if (next != null) {
+                            Method nextReplaced = ReflectUtil.findMethodInHierarchy(
+                                    next.getClass(), "handleReplacedState",
+                                    contentViewCls, ArrayList.class, Boolean.class);
+                            if (nextReplaced != null) {
+                                invokeSafe(nextReplaced, next, view, chain.getArg(1), chain.getArg(2));
+                            }
                         }
                     }
+                    return null;
+                } catch (Throwable t) {
+                    module.log(Log.WARN, TAG, "SmallIslandStateHandler.handleReplacedState fallback", t);
+                    return chain.proceed();
                 }
-                return null;
             });
 
             Method handleFillIn = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_SMALL_HANDLER, "handleFillInState", ArrayList.class);
-            module.hook(handleFillIn).intercept(chain -> {
-                Object self = chain.getThisObject();
-                Object next = ReflectUtil.invoke(self, "getNext");
-                if (next != null) {
-                    Method nextFill = ReflectUtil.findMethodInHierarchy(
-                            next.getClass(), "handleFillInState", ArrayList.class);
-                    if (nextFill != null) {
-                        return nextFill.invoke(next, chain.getArg(0));
+            ReflectUtil.hookProtective(module, handleFillIn, chain -> {
+                try {
+                    Object self = chain.getThisObject();
+                    Object next = ReflectUtil.invoke(self, "getNext");
+                    if (next != null) {
+                        Method nextFill = ReflectUtil.findMethodInHierarchy(
+                                next.getClass(), "handleFillInState", ArrayList.class);
+                        if (nextFill != null) {
+                            return invokeSafe(nextFill, next, chain.getArg(0));
+                        }
                     }
+                    return null;
+                } catch (Throwable t) {
+                    module.log(Log.WARN, TAG, "SmallIslandStateHandler.handleFillInState fallback", t);
+                    return chain.proceed();
                 }
-                return null;
             });
             module.log(Log.INFO, TAG, "hooked SmallIslandStateHandler (disabled on Pad)");
         } catch (Throwable t) {
@@ -2412,37 +2649,68 @@ final class PluginHooks {
             Class<?> contentViewCls = ReflectUtil.loadClass(pluginCl, CLS_CONTENT_VIEW);
             Method setCurrent = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BIG_HANDLER, "setCurrent", contentViewCls);
-            module.hook(setCurrent).intercept(chain -> {
+            ReflectUtil.hookProtective(module, setCurrent, chain -> {
                 Object ret = chain.proceed();
-                PadIslandBridge.onActiveBigIslandChanged(chain.getArg(0));
+                try {
+                    PadIslandBridge.onActiveBigIslandChanged(chain.getArg(0));
+                } catch (Throwable ignored) {
+                }
                 return ret;
             });
 
             Method bigFillIn = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_BIG_HANDLER, "handleFillInState", ArrayList.class);
-            module.hook(bigFillIn).intercept(chain -> {
+            ReflectUtil.hookProtective(module, bigFillIn, chain -> {
                 Object self = chain.getThisObject();
+                Object arg0 = chain.getArg(0);
                 @SuppressWarnings("unchecked")
-                ArrayList<Object> hiddenList = (ArrayList<Object>) chain.getArg(0);
+                ArrayList<Object> hiddenList = arg0 instanceof ArrayList ? (ArrayList<Object>) arg0 : null;
                 Object promoted = chain.proceed();
-                if (promoted != null) {
-                    Object state = ReflectUtil.getField(promoted, "state");
-                    if (state != null && "Deleted".equals(state.getClass().getSimpleName())) {
+                try {
+                    if (promoted != null && isDeletedState(promoted)) {
+                        PadIslandBridge.onContentViewDeleted(promoted);
+                        if (hiddenList != null && !hiddenList.isEmpty() && hiddenList.get(0) == promoted) {
+                            hiddenList.remove(0);
+                        }
+                        if (hiddenList != null) {
+                            while (!hiddenList.isEmpty()) {
+                                Object head = hiddenList.get(0);
+                                if (head == null || isDeletedState(head)) {
+                                    PadIslandBridge.onContentViewDeleted(head);
+                                    hiddenList.remove(0);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
                         Method sc = ReflectUtil.findMethodInHierarchy(
                                 self.getClass(), "setCurrent", contentViewCls);
-                        if (sc != null) sc.invoke(self, new Object[]{null});
-                        return null;
+                        if (sc != null) invokeSafe(sc, self, new Object[]{null});
+
+                        if (hiddenList != null && !hiddenList.isEmpty()) {
+                            promoted = chain.proceed(new Object[]{hiddenList});
+                            if (promoted != null && isDeletedState(promoted)) {
+                                PadIslandBridge.onContentViewDeleted(promoted);
+                                if (sc != null) invokeSafe(sc, self, new Object[]{null});
+                                return null;
+                            }
+                        } else {
+                            return null;
+                        }
                     }
-                    if (hiddenList != null && !hiddenList.isEmpty() && hiddenList.get(0) == promoted) {
+                    if (promoted != null && hiddenList != null && !hiddenList.isEmpty()
+                            && hiddenList.get(0) == promoted) {
                         hiddenList.remove(0);
                         Object smallNext = ReflectUtil.invoke(self, "getNext");
                         Object hiddenNext = smallNext != null ? ReflectUtil.invoke(smallNext, "getNext") : null;
                         if (hiddenNext != null) {
                             Method hf = ReflectUtil.findMethodInHierarchy(
                                     hiddenNext.getClass(), "handleFillInState", ArrayList.class);
-                            if (hf != null) hf.invoke(hiddenNext, hiddenList);
+                            if (hf != null) invokeSafe(hf, hiddenNext, hiddenList);
                         }
                     }
+                } catch (Throwable t) {
+                    module.log(Log.WARN, TAG, "BigIslandStateHandler.handleFillInState error", t);
                 }
                 return promoted;
             });
@@ -2454,11 +2722,11 @@ final class PluginHooks {
         // 3) DynamicIslandWindowState: disable swipe & phone desktop animation on Tablet (A16 L197 & L322)
         try {
             Method canSwipe = ReflectUtil.findDeclaredMethod(pluginCl, CLS_WINDOW_STATE, "canSwipe");
-            module.hook(canSwipe).intercept(chain -> Boolean.FALSE);
+            ReflectUtil.hookProtective(module, canSwipe, chain -> Boolean.FALSE);
 
             Method adaptDesktop = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_WINDOW_STATE, "isAdaptDesktopAnimation", Context.class);
-            module.hook(adaptDesktop).intercept(chain -> Boolean.FALSE);
+            ReflectUtil.hookProtective(module, adaptDesktop, chain -> Boolean.FALSE);
             module.log(Log.INFO, TAG, "hooked DynamicIslandWindowState");
         } catch (Throwable t) {
             module.log(Log.WARN, TAG, "hook DynamicIslandWindowState failed", t);
@@ -2474,14 +2742,17 @@ final class PluginHooks {
             Method handleSwipe = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_SWIPE_COORDINATOR, "handleSwipe",
                     float.class, float.class, boolean.class, ArrayList.class);
-            module.hook(handleSwipe).intercept(chain -> {
-                if (!Boolean.TRUE.equals(chain.getArg(2))) {
-                    return null;
-                }
-                Object expHandler = ReflectUtil.invoke(chain.getThisObject(), "getExpandedStateHandler");
-                Object curExpanded = expHandler != null ? ReflectUtil.invoke(expHandler, "getCurrent") : null;
-                if (curExpanded == null) {
-                    return null;
+            ReflectUtil.hookProtective(module, handleSwipe, chain -> {
+                try {
+                    if (!Boolean.TRUE.equals(chain.getArg(2))) {
+                        return null;
+                    }
+                    Object expHandler = ReflectUtil.invoke(chain.getThisObject(), "getExpandedStateHandler");
+                    Object curExpanded = expHandler != null ? ReflectUtil.invoke(expHandler, "getCurrent") : null;
+                    if (curExpanded == null) {
+                        return null;
+                    }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -2494,11 +2765,14 @@ final class PluginHooks {
         try {
             Method longClick = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_TOUCH_INTERACTOR, "performLongClick");
-            module.hook(longClick).intercept(chain -> {
-                boolean downInBig = ReflectUtil.getBooleanField(
-                        chain.getThisObject(), "downInBigIsland", false);
-                if (downInBig) {
-                    return Boolean.TRUE;
+            ReflectUtil.hookProtective(module, longClick, chain -> {
+                try {
+                    boolean downInBig = ReflectUtil.getBooleanField(
+                            chain.getThisObject(), "downInBigIsland", false);
+                    if (downInBig) {
+                        return Boolean.TRUE;
+                    }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });
@@ -2508,14 +2782,22 @@ final class PluginHooks {
         }
     }
 
+    private static boolean isDeletedState(Object contentView) {
+        if (contentView == null) return false;
+        Object state = ReflectUtil.getField(contentView, "state");
+        return state != null && "Deleted".equals(state.getClass().getSimpleName());
+    }
+
     private static void hookConfigChanged(XposedModule module, ClassLoader pluginCl) {
         try {
             Method onConfig = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_WINDOW_VIEW_CTRL, "onConfigChanged", Configuration.class);
-            module.hook(onConfig).intercept(chain -> {
+            ReflectUtil.hookProtective(module, onConfig, chain -> {
                 Object ret = chain.proceed();
                 try {
                     Object windowView = ReflectUtil.invoke(chain.getThisObject(), "getView");
+                    Context fallbackCtx = windowView instanceof View ? ((View) windowView).getContext() : null;
+                    PadIslandBridge.refreshPadExpandedWidth(fallbackCtx);
                     Object list = ReflectUtil.getField(windowView, "contentViewList");
                     if (list instanceof Iterable) {
                         for (Object item : (Iterable<?>) list) {
@@ -2569,28 +2851,31 @@ final class PluginHooks {
             Method updateWinAnimStart = ReflectUtil.findDeclaredMethod(
                     pluginCl, CLS_EVENT_COORDINATOR, "updateWindowHeightAnimStart",
                     boolean.class, contentViewCls);
-            module.hook(updateWinAnimStart).intercept(chain -> {
-                boolean needExpand = Boolean.TRUE.equals(chain.getArg(0));
-                if (!needExpand) {
-                    Object coord = chain.getThisObject();
-                    Object view = chain.getArg(1);
-                    int collapseCount = ReflectUtil.getIntField(coord, "collapseAnimationRunningCount", 0);
-                    if (collapseCount <= 0 && getCurrentWindowHeightValue(coord) == 0) {
-                        Object bigHandler = ReflectUtil.getField(coord, "bigIslandStateHandler");
-                        Object curTempShow = bigHandler != null
-                                ? ReflectUtil.invoke(bigHandler, "getCurrentTempShow") : null;
-                        Object curBig = bigHandler != null
-                                ? ReflectUtil.invoke(bigHandler, "getCurrent") : null;
-                        if (curTempShow == null
-                                && curBig != null
-                                && PadIslandBridge.isContentViewPadNoPropOnce(curBig)
-                                && PadIslandBridge.isContentViewTempHidden(curBig)
-                                && !isExpandedState(view)
-                                && !isLastStateExpanded(view)
-                                && !isCoordinatorTempHiddenChanging(coord)) {
-                            return null;
+            ReflectUtil.hookProtective(module, updateWinAnimStart, chain -> {
+                try {
+                    boolean needExpand = Boolean.TRUE.equals(chain.getArg(0));
+                    if (!needExpand) {
+                        Object coord = chain.getThisObject();
+                        Object view = chain.getArg(1);
+                        int collapseCount = ReflectUtil.getIntField(coord, "collapseAnimationRunningCount", 0);
+                        if (collapseCount <= 0 && getCurrentWindowHeightValue(coord) == 0) {
+                            Object bigHandler = ReflectUtil.getField(coord, "bigIslandStateHandler");
+                            Object curTempShow = bigHandler != null
+                                    ? ReflectUtil.invoke(bigHandler, "getCurrentTempShow") : null;
+                            Object curBig = bigHandler != null
+                                    ? ReflectUtil.invoke(bigHandler, "getCurrent") : null;
+                            if (curTempShow == null
+                                    && curBig != null
+                                    && PadIslandBridge.isContentViewPadNoPropOnce(curBig)
+                                    && PadIslandBridge.isContentViewTempHidden(curBig)
+                                    && !isExpandedState(view)
+                                    && !isLastStateExpanded(view)
+                                    && !isCoordinatorTempHiddenChanging(coord)) {
+                                return null;
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
                 return chain.proceed();
             });

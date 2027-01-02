@@ -30,24 +30,16 @@ final class PadMediaDrag implements View.OnAttachStateChangeListener {
         try {
             Method outline = ReflectUtil.findDeclaredMethod(cl, fakeClass, "updateOutline",
                     int.class, int.class, boolean.class);
-            Method visibility = ReflectUtil.findDeclaredMethod(cl, fakeClass, "setVisibility", int.class);
-            Method reset = ReflectUtil.findDeclaredMethod(cl, fakeClass, "resetFakeViewState");
-            Method handoff = ReflectUtil.findDeclaredMethod(cl, fakeClass, "updateViewStateWhenOpenAnimStart");
-            for (Method end : new Method[]{visibility, reset, handoff}) {
-                module.hook(end).intercept(chain -> {
-                    if (end != visibility || (int) chain.getArg(0) != View.VISIBLE) {
-                        finish((View) chain.getThisObject());
-                    }
-                    return chain.proceed();
-                });
-            }
-            module.hook(outline).intercept(chain -> {
+            ReflectUtil.hookProtective(module, outline, chain -> {
                 Object result = chain.proceed();
-                View fake = (View) chain.getThisObject();
+                View fake = null;
                 try {
+                    fake = (View) chain.getThisObject();
                     update(fake, (int) chain.getArg(0), (boolean) chain.getArg(2));
                 } catch (Throwable t) {
-                    finish(fake);
+                    if (fake != null) {
+                        safeFinish(fake);
+                    }
                     Log.w(TAG, "Media drag background update failed", t);
                 }
                 return result;
@@ -55,6 +47,46 @@ final class PadMediaDrag implements View.OnAttachStateChangeListener {
             module.log(Log.INFO, TAG, "hooked media drag background on fake updateOutline");
         } catch (Throwable t) {
             module.log(Log.WARN, TAG, "hook media drag background failed", t);
+            return;
+        }
+
+        // Hook end/cleanup triggers independently so a signature change on one does not disable updateOutline
+        try {
+            Method visibility = ReflectUtil.findDeclaredMethod(cl, fakeClass, "setVisibility", int.class);
+            ReflectUtil.hookProtective(module, visibility, chain -> {
+                try {
+                    if ((int) chain.getArg(0) != View.VISIBLE) {
+                        safeFinish((View) chain.getThisObject());
+                    }
+                } catch (Throwable ignored) {
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            module.log(Log.WARN, TAG, "hook media drag fake setVisibility skipped", t);
+        }
+
+        for (String endName : new String[]{"resetFakeViewState", "updateViewStateWhenOpenAnimStart"}) {
+            try {
+                Method end = ReflectUtil.findDeclaredMethod(cl, fakeClass, endName);
+                ReflectUtil.hookProtective(module, end, chain -> {
+                    try {
+                        safeFinish((View) chain.getThisObject());
+                    } catch (Throwable ignored) {
+                    }
+                    return chain.proceed();
+                });
+            } catch (Throwable t) {
+                module.log(Log.WARN, TAG, "hook media drag fake " + endName + " skipped", t);
+            }
+        }
+    }
+
+    private static void safeFinish(View fake) {
+        if (fake == null) return;
+        try {
+            finish(fake);
+        } catch (Throwable ignored) {
         }
     }
 

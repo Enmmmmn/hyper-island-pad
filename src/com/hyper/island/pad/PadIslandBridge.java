@@ -6,6 +6,7 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.RenderEffect;
 import android.graphics.Shader;
+import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
@@ -17,6 +18,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Shared in-process state bridge between SystemUI hooks (MiuiSystemUI ClassLoader)
@@ -55,10 +57,11 @@ final class PadIslandBridge {
     }
 
     private static final WeakHashMap<Object, PadViewState> VIEW_STATES = new WeakHashMap<>();
-    private static final java.util.concurrent.ConcurrentHashMap<String, PadViewState> KEY_STATES =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, WeakReference<PadViewState>> KEY_STATES =
+            new ConcurrentHashMap<>();
     private static final Set<Object> TRACKED_CONTENT_VIEWS =
             Collections.newSetFromMap(new WeakHashMap<>());
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
     private static volatile int statusBarDatePosX = -1;
     private static volatile int statusBarDateMarginTop = 0;
@@ -66,6 +69,7 @@ final class PadIslandBridge {
     private static volatile int padExpandedWidth = 0;
 
     private static volatile ClassLoader sysUiClassLoader = null;
+    private static volatile WeakReference<Context> sysUiContextRef = new WeakReference<>(null);
     private static volatile WeakReference<View> padClockViewRef = new WeakReference<>(null);
     private static volatile WeakReference<Object> stretchAnimRef = new WeakReference<>(null);
     private static volatile WeakReference<Object> activeBigIslandViewRef = new WeakReference<>(null);
@@ -111,33 +115,81 @@ final class PadIslandBridge {
         return VIEW_STATES.get(contentView);
     }
 
+    private static void runOnMainThread(Runnable r) {
+        if (r == null) return;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            r.run();
+        } else {
+            MAIN_HANDLER.post(r);
+        }
+    }
+
     static void registerStateKey(PadViewState st, Object islandData) {
         if (st == null || islandData == null) return;
         Object keyObj = ReflectUtil.invoke(islandData, "getKey");
         if (keyObj instanceof String && !((String) keyObj).isEmpty()) {
             String key = (String) keyObj;
+            String prevKey = st.dataKey;
+            if (prevKey != null && !prevKey.equals(key)) {
+                WeakReference<PadViewState> prevRef = KEY_STATES.get(prevKey);
+                if (prevRef != null && (prevRef.get() == null || prevRef.get() == st)) {
+                    KEY_STATES.remove(prevKey, prevRef);
+                }
+            }
             st.dataKey = key;
-            KEY_STATES.put(key, st);
+            KEY_STATES.put(key, new WeakReference<>(st));
+        }
+    }
+
+    static synchronized void onContentViewDeleted(Object contentView) {
+        if (contentView == null) return;
+        PadViewState st = VIEW_STATES.get(contentView);
+        if (st != null && st.dataKey != null) {
+            WeakReference<PadViewState> ref = KEY_STATES.get(st.dataKey);
+            if (ref != null && (ref.get() == null || ref.get() == st)) {
+                KEY_STATES.remove(st.dataKey, ref);
+            }
+            st.dataKey = null;
+        }
+        Object data = ReflectUtil.getField(contentView, "currentIslandData");
+        if (data != null) {
+            Object keyObj = ReflectUtil.invoke(data, "getKey");
+            if (keyObj instanceof String) {
+                WeakReference<PadViewState> ref = KEY_STATES.get(keyObj);
+                if (ref != null && (ref.get() == null || ref.get() == st)) {
+                    KEY_STATES.remove(keyObj, ref);
+                }
+            }
         }
     }
 
     static synchronized PadViewState findStateByData(Object islandData) {
         if (islandData == null) return null;
         Object keyObj = ReflectUtil.invoke(islandData, "getKey");
-        if (keyObj instanceof String) {
-            PadViewState byKey = KEY_STATES.get(keyObj);
-            if (byKey != null) return byKey;
-        }
         for (Object v : TRACKED_CONTENT_VIEWS) {
             if (v == null) continue;
             Object data = ReflectUtil.getField(v, "currentIslandData");
             if (data == islandData) {
                 return VIEW_STATES.get(v);
             }
-            if (keyObj instanceof String && data != null) {
-                Object dk = ReflectUtil.invoke(data, "getKey");
-                if (keyObj.equals(dk)) {
-                    return VIEW_STATES.get(v);
+        }
+        if (keyObj instanceof String) {
+            WeakReference<PadViewState> ref = KEY_STATES.get(keyObj);
+            if (ref != null) {
+                PadViewState byKey = ref.get();
+                if (byKey != null) {
+                    return byKey;
+                }
+                KEY_STATES.remove(keyObj, ref);
+            }
+            for (Object v : TRACKED_CONTENT_VIEWS) {
+                if (v == null) continue;
+                Object data = ReflectUtil.getField(v, "currentIslandData");
+                if (data != null) {
+                    Object dk = ReflectUtil.invoke(data, "getKey");
+                    if (keyObj.equals(dk)) {
+                        return VIEW_STATES.get(v);
+                    }
                 }
             }
         }
@@ -228,6 +280,29 @@ final class PadIslandBridge {
         return sysUiClassLoader;
     }
 
+    static void setSysUiContext(Context ctx) {
+        if (ctx != null) {
+            sysUiContextRef = new WeakReference<>(ctx);
+        }
+    }
+
+    static void refreshPadExpandedWidth(Context fallbackCtx) {
+        Context sysCtx = sysUiContextRef.get();
+        if (sysCtx == null) {
+            View clk = padClockViewRef.get();
+            if (clk != null) {
+                sysCtx = clk.getContext();
+            }
+        }
+        Context targetCtx = sysCtx != null ? sysCtx : fallbackCtx;
+        if (targetCtx != null) {
+            int w = SystemUiHooks.computePadExpandedWidth(targetCtx);
+            if (w > 0) {
+                padExpandedWidth = w;
+            }
+        }
+    }
+
     static void setPadExpandedWidth(int widthPx) {
         if (widthPx > 0) {
             padExpandedWidth = widthPx;
@@ -260,8 +335,17 @@ final class PadIslandBridge {
         return Boolean.TRUE.equals(DISPATCHING_SHADE.get());
     }
 
-    static void recordSysUiNotifAppearance(boolean value) {
+    static boolean onSysUiNotifAppearance(boolean value) {
+        boolean prev = lastSysUiNotifAppearance;
         lastSysUiNotifAppearance = value;
+        if (!value && prev) {
+            // Host explicitly transitioned panel from expanded -> collapsed; clear any stale swipe latches
+            notifSwipeHidden = false;
+            ccSwipeHidden = false;
+        }
+        boolean effective = value || notifSwipeHidden || ccSwipeHidden;
+        lastDispatchedPanelHidden = effective;
+        return effective;
     }
 
     static void recordDispatchedPanelHidden(boolean value) {
@@ -286,7 +370,6 @@ final class PadIslandBridge {
         lastDispatchedPanelHidden = target;
         final Object ctrl = windowViewControllerRef.get();
         if (ctrl == null) return;
-        Object viewObj = ReflectUtil.invoke(ctrl, "getView");
         Runnable task = () -> {
             DISPATCHING_SHADE.set(Boolean.TRUE);
             try {
@@ -300,13 +383,7 @@ final class PadIslandBridge {
                 DISPATCHING_SHADE.set(Boolean.FALSE);
             }
         };
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            task.run();
-        } else if (viewObj instanceof View) {
-            ((View) viewObj).post(task);
-        } else {
-            task.run();
-        }
+        runOnMainThread(task);
     }
 
     static void reapplyPadStretch() {
@@ -317,7 +394,11 @@ final class PadIslandBridge {
     }
 
     static boolean isLeftPadIslandActive() {
-        return leftPadIslandShowing && activePadIslandWidth > 0;
+        if (!leftPadIslandShowing || activePadIslandWidth <= 0) {
+            return false;
+        }
+        Object active = activeBigIslandViewRef.get();
+        return active != null && !isContentViewTempHidden(active);
     }
 
     static int getActivePadIslandWidth() {
@@ -327,6 +408,7 @@ final class PadIslandBridge {
     static void registerStatusBarViews(View padClockView, Object stretchAnim) {
         if (padClockView != null) {
             padClockViewRef = new WeakReference<>(padClockView);
+            setSysUiContext(padClockView.getContext());
         }
         if (stretchAnim != null) {
             stretchAnimRef = new WeakReference<>(stretchAnim);
@@ -334,12 +416,13 @@ final class PadIslandBridge {
     }
 
     static void clearStatusBarViews() {
-        cancelPadClockAnimator(padClockViewRef.get());
+        final View oldClock = padClockViewRef.get();
         padClockViewRef = new WeakReference<>(null);
         stretchAnimRef = new WeakReference<>(null);
         lastAppliedPadStretchShowing = false;
         lastAppliedNotifTx = Float.NaN;
         padClockHideProgress = 0f;
+        runOnMainThread(() -> cancelPadClockAnimator(oldClock));
     }
 
     static boolean isPadClockAnimatingHide() {
@@ -348,14 +431,21 @@ final class PadIslandBridge {
 
     static void forceHidePadClockImmediate(View padClock) {
         if (padClock == null) return;
-        if (isPadClockAnimatingHide()) return; // let our own blur-out animation finish!
-        cancelPadClockAnimator(padClock);
-        padClock.animate().cancel();
-        padClockHideProgress = 1f;
-        padClock.setAlpha(0f);
-        padClock.setScaleX(PAD_CLOCK_MIN_SCALE);
-        padClock.setScaleY(PAD_CLOCK_MIN_SCALE);
-        applyViewRenderBlur(padClock, 0f);
+        runOnMainThread(() -> {
+            if (isPadClockAnimatingHide()) {
+                // Cancel any competing ViewPropertyAnimator started by host (e.g. showClock)
+                // while letting our own blur-out ValueAnimator finish smoothly.
+                padClock.animate().cancel();
+                return;
+            }
+            cancelPadClockAnimator(padClock);
+            padClock.animate().cancel();
+            padClockHideProgress = 1f;
+            padClock.setAlpha(0f);
+            padClock.setScaleX(PAD_CLOCK_MIN_SCALE);
+            padClock.setScaleY(PAD_CLOCK_MIN_SCALE);
+            applyViewRenderBlur(padClock, 0f);
+        });
     }
 
     private static void cancelPadClockAnimator(View padClock) {
@@ -430,7 +520,7 @@ final class PadIslandBridge {
         Object active = activeBigIslandViewRef.get();
         if (active == contentView || (active == null && isContentViewPadNoPropOnce(contentView))) {
             activePadIslandWidth = widthPx;
-            if (leftPadIslandShowing) {
+            if (isLeftPadIslandActive()) {
                 Object stretch = stretchAnimRef.get();
                 if (stretch != null) {
                     applyPadStretch(stretch, true, true);
@@ -447,12 +537,33 @@ final class PadIslandBridge {
      */
     static void applyPadStretch(Object stretchAnim, boolean showing, boolean animate) {
         if (stretchAnim == null) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            final WeakReference<Object> ref = new WeakReference<>(stretchAnim);
+            MAIN_HANDLER.post(() -> {
+                Object s = ref.get();
+                if (s != null) {
+                    applyPadStretch(s, showing, animate);
+                }
+            });
+            return;
+        }
+        try {
+            applyPadStretchOnMain(stretchAnim, showing, animate);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void applyPadStretchOnMain(Object stretchAnim, boolean showing, boolean animate) {
         stretchAnimRef = new WeakReference<>(stretchAnim);
 
-        View leftContainer = (View) ReflectUtil.getField(stretchAnim, "leftContainer");
-        View rightContainer = (View) ReflectUtil.getField(stretchAnim, "rightContainer");
-        View privacyArea = (View) ReflectUtil.getField(stretchAnim, "privacyArea");
-        View notificationView = (View) ReflectUtil.getField(stretchAnim, "notificationView");
+        Object leftObj = ReflectUtil.getField(stretchAnim, "leftContainer");
+        Object rightObj = ReflectUtil.getField(stretchAnim, "rightContainer");
+        Object privacyObj = ReflectUtil.getField(stretchAnim, "privacyArea");
+        Object notifObj = ReflectUtil.getField(stretchAnim, "notificationView");
+        View leftContainer = leftObj instanceof View ? (View) leftObj : null;
+        View rightContainer = rightObj instanceof View ? (View) rightObj : null;
+        View privacyArea = privacyObj instanceof View ? (View) privacyObj : null;
+        View notificationView = notifObj instanceof View ? (View) notifObj : null;
         View padClockView = padClockViewRef.get();
 
         if (leftContainer != null) leftContainer.setTranslationX(0f);
@@ -647,6 +758,11 @@ final class PadIslandBridge {
                 boolean isBigState = state != null && "BigIsland".equals(state.getClass().getSimpleName());
                 if (isBigState && !isContentViewTempHidden(v)) {
                     view.post(() -> {
+                        if (!view.isAttachedToWindow()) return;
+                        Object curState = ReflectUtil.getField(v, "state");
+                        if (curState == null || !"BigIsland".equals(curState.getClass().getSimpleName())) {
+                            return;
+                        }
                         if (isContentViewTempHidden(v)) return;
                         // Sync BOTH the animation delegate's clip box (containerClipStart/End)
                         // AND bigIslandView.translationX atomically so minute-tick clock width changes

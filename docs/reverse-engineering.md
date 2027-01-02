@@ -28,7 +28,7 @@
 | 常驻岛高度 (`island_height_pad`) | `28dp` | A15 原手机值 `34dp` |
 | 常驻岛宽范围 (`big_island_min/max_width_pad`) | `74dp` – `180dp`，压缩档 `87dp` | `DynamicIslandContentViewPadHelper` 三段宽度公式 |
 | 中间间距 (`big_island_fixed_margin_width_pad`) | `6dp` | 替代手机居中挖孔区 `area_cutout`；若左右内容总宽不足 `74dp`，用 `area_cutout` 补齐最小宽度 |
-| 标题与图标尺寸 | 标题高 `16dp` / 字号 `12dp`；图标 `16/18/26dp` | 去掉手机模板右侧渐隐遮罩，改水平渐隐 |
+| 标题与图标尺寸 | 标题高 `16dp` / 字号 `12dp`；图标 `16/18/26dp` | 将手机模板右侧纯黑渐隐遮罩替换为 `16dp` `DST_OUT` 透明通道渐隐遮罩，配合文本内层水平渐隐 |
 | 停靠位置 | 常驻岛（`properties != 0`）紧贴左上角时钟 `mClockView` 右侧；临时岛（`properties == 0`）保持居中 | 临时岛竖屏位于状态栏下方 `8dp` |
 | 展开卡片宽 / 音乐展开卡宽 | `notification_panel_width - 2 * notification_side_paddings`（`pipa` 实测 `504 - 28 = 476dp`） | 同步覆盖 `measureExpandedViewHeight`、`updateExpandedView`、`updateExpandedSize` 与 `PlayerIslandConstraintLayout.onMeasure` |
 | 横屏展开顶边距 (`expandedViewY`) | `7.27dp + 2dp = 9.27dp` | 必须先写入状态栏基准 `islandWindowHeight` 再覆写横屏 `expandedViewY` |
@@ -121,13 +121,15 @@
 
 | 类名 | Hook 方法 / 字段 |
 |---|---|
+| `android.content.res.Resources` | `getDimensionPixelSize`、`getDimension`（仅针对插件资源覆盖平板 dimen） |
 | `miui.systemui.util.CommonUtils` | 静态字段 `NOT_SUPPORT_LOTTIE = false` |
-| `miui.systemui.dynamicisland.template.IslandTemplateBuilder` & `IslandTemplateFactory` | `updateCutoutWidth` |
+| `miui.systemui.dynamicisland.template.IslandTemplateBuilder` & `IslandTemplateFactory` | `<init>`、`updateCutoutWidth` |
 | `miui.systemui.dynamicisland.module.IslandModuleViewHolderAdapter` | `createModuleViewHolder` |
 | `miui.systemui.dynamicisland.module.IslandIconViewHolder` & `$Companion$lottieValueCallback` | `setLottieColor`、`getValue`（复用 SystemUI `libmonet.hct.Hct` 复刻 A16 `MiPalette` 取色与 60% 透明度） |
 | `miui.systemui.dynamicisland.model.TimerInfo` & `miui.systemui.notification.focus.model.TimerInfo` | `getTimerSystemCurrent`（缺省且 `timerWhen != null` 时以 `System.currentTimeMillis()` 兜底，兼容省略该字段的 HyperOS 4 计时岛） |
 | `miui.systemui.dynamicisland.window.content.DynamicIslandBaseContentView` | `calculateBigIslandWidth`、`calculateBigIslandY`、`getCurrentBigIslandX`、`doBigIslandAnim`、`hasSmallIsland`、`updateExpandedSize`、`updateMedianLuma`、`updateShadow`、`updateDarkLightMode`、`canExpandedViewSlide` |
-| `miui.systemui.dynamicisland.window.content.DynamicIslandContentView` | `updateExpandedView`、`updateExpandViewBlur` |
+| `miui.systemui.dynamicisland.window.content.DynamicIslandContentView` | `onFinishInflate`、`updateBigIslandView`、`updateExpandedView`、`updateExpandViewBlur` |
+| `miui.systemui.dynamicisland.window.content.DynamicIslandContentFakeView` | `onFinishInflate`、`updateBigIslandView`、`updateOutline`、`setVisibility`、`resetFakeViewState`、`updateViewStateWhenOpenAnimStart`（含 `PadMediaDrag` 媒体卡片下拉背景同步拉伸） |
 | `miui.systemui.dynamicisland.window.DynamicIslandWindowView` | `measureExpandedViewHeight`、`onIslandTempHide` |
 | `miui.systemui.dynamicisland.window.DynamicIslandWindowViewController` | `notificationAppearance`、`handleDynamicIsland`、`onConfigChanged` |
 | `miui.systemui.controlcenter.windowview.ControlCenterExpandController` | `notifyExpandHeightChanged`、`notifyAppearanceChanged` |

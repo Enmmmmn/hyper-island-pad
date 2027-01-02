@@ -7,6 +7,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.PriorityQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * Exact pure-Java port of HyperOS 3.3 (A16) MiPalette HCT music-wave color extraction
@@ -43,28 +47,63 @@ final class PadMusicWavePalette {
     private static volatile Field hctFieldTone = null;
     private static volatile Field hctFieldArgb = null;
 
-    private static volatile boolean hasColors = false;
-    private static volatile int gradientTopColor = (DEFAULT_MAIN_COLOR & 0x00FFFFFF) | (ALPHA_60_PERCENT << 24);
-    private static volatile int gradientBottomColor = (DEFAULT_MAIN_COLOR & 0x00FFFFFF) | (ALPHA_60_PERCENT << 24);
-    private static volatile int topRgbOpaque = DEFAULT_MAIN_COLOR;
-    private static volatile int bottomRgbOpaque = DEFAULT_MAIN_COLOR;
+    static final class PaletteResult {
+        final int topRgbOpaque;
+        final int bottomRgbOpaque;
+        final int gradientTopColor;
+        final int gradientBottomColor;
+        final Integer[] gradientStops;
+
+        PaletteResult(int topRgbOpaque, int bottomRgbOpaque, int gradientTopColor, int gradientBottomColor) {
+            this.topRgbOpaque = topRgbOpaque;
+            this.bottomRgbOpaque = bottomRgbOpaque;
+            this.gradientTopColor = gradientTopColor;
+            this.gradientBottomColor = gradientBottomColor;
+            this.gradientStops = new Integer[]{gradientTopColor, gradientBottomColor};
+        }
+    }
+
+    private static final int DEFAULT_GRADIENT_COLOR =
+            (DEFAULT_MAIN_COLOR & 0x00FFFFFF) | (ALPHA_60_PERCENT << 24);
+    private static final Integer[] DEFAULT_GRADIENT_STOPS =
+            new Integer[]{DEFAULT_GRADIENT_COLOR, DEFAULT_GRADIENT_COLOR};
+
+    // Single-threaded background executor so GPU readback & reflective HCT never block SystemUI's UI thread
+    // and BIN_FILTER_CACHE has strictly single-threaded mutation without lock contention.
+    private static final ExecutorService PALETTE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "HyperIslandPad-Palette");
+        t.setDaemon(true);
+        t.setPriority(Thread.NORM_PRIORITY - 1);
+        return t;
+    });
+    private static final AtomicLong REQUEST_SEQ = new AtomicLong(0L);
+
+    private static volatile PaletteResult currentResult = null;
 
     private PadMusicWavePalette() {}
 
     static boolean hasExtractedColors() {
-        return hasColors;
+        return currentResult != null;
     }
 
     static Integer[] getGradientStops() {
-        return new Integer[]{gradientTopColor, gradientBottomColor};
+        PaletteResult r = currentResult;
+        return r != null ? r.gradientStops : DEFAULT_GRADIENT_STOPS;
     }
 
     static int getTopRgbOpaque() {
-        return topRgbOpaque;
+        PaletteResult r = currentResult;
+        return r != null ? r.topRgbOpaque : DEFAULT_MAIN_COLOR;
     }
 
     static int getBottomRgbOpaque() {
-        return bottomRgbOpaque;
+        PaletteResult r = currentResult;
+        return r != null ? r.bottomRgbOpaque : DEFAULT_MAIN_COLOR;
+    }
+
+    static void reset() {
+        REQUEST_SEQ.incrementAndGet();
+        currentResult = null;
     }
 
     static boolean isHctAvailable() {
@@ -73,28 +112,57 @@ final class PadMusicWavePalette {
     }
 
     /**
-     * Extracts A16-matching gradientTopColor ("tertiary", toneIndex=14, 60% alpha) and
-     * gradientBottomColor ("primary", toneIndex=12, 60% alpha) from the album art bitmap.
+     * Asynchronously extracts A16-matching gradientTopColor ("tertiary", toneIndex=14, 60% alpha)
+     * and gradientBottomColor ("primary", toneIndex=12, 60% alpha) from the album art bitmap on a
+     * dedicated single-threaded background executor. Monotonic request sequence prevents stale tasks
+     * from overwriting newer track colors.
      *
-     * @return true if extraction succeeded via libmonet Hct, false if Hct is unavailable.
+     * @return true if extraction was scheduled via libmonet Hct, false if unavailable or bitmap invalid.
      */
-    static boolean updateFromBitmap(Bitmap bitmap) {
-        if (bitmap == null || bitmap.isRecycled()) return false;
+    static boolean updateFromBitmapAsync(Bitmap bitmap, Consumer<PaletteResult> onExtracted) {
+        if (bitmap == null || bitmap.isRecycled()) {
+            reset();
+            return false;
+        }
         if (!isHctAvailable()) return false;
 
+        final long seq = REQUEST_SEQ.incrementAndGet();
+        try {
+            PALETTE_EXECUTOR.execute(() -> {
+                if (REQUEST_SEQ.get() != seq || bitmap.isRecycled()) {
+                    return;
+                }
+                PaletteResult res = computePalette(bitmap);
+                if (res != null && REQUEST_SEQ.get() == seq) {
+                    currentResult = res;
+                    if (onExtracted != null) {
+                        try {
+                            onExtracted.accept(res);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            });
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static PaletteResult computePalette(Bitmap bitmap) {
+        if (bitmap == null || bitmap.isRecycled()) return null;
         int mainColor = extractMainColorHct(bitmap);
         HctValues hct = toHct(mainColor);
-        if (hct == null) return false;
+        if (hct == null) return null;
 
         int topRgb = fromHctToArgb(hct.hue + TERTIARY_HUE_SHIFT, TERTIARY_CHROMA, TERTIARY_TONE, mainColor);
         int botRgb = fromHctToArgb(hct.hue, Math.max(hct.chroma, PRIMARY_MIN_CHROMA), PRIMARY_TONE, mainColor);
 
-        topRgbOpaque = topRgb | 0xFF000000;
-        bottomRgbOpaque = botRgb | 0xFF000000;
-        gradientTopColor = (topRgb & 0x00FFFFFF) | (ALPHA_60_PERCENT << 24);
-        gradientBottomColor = (botRgb & 0x00FFFFFF) | (ALPHA_60_PERCENT << 24);
-        hasColors = true;
-        return true;
+        return new PaletteResult(
+                topRgb | 0xFF000000,
+                botRgb | 0xFF000000,
+                (topRgb & 0x00FFFFFF) | (ALPHA_60_PERCENT << 24),
+                (botRgb & 0x00FFFFFF) | (ALPHA_60_PERCENT << 24));
     }
 
     private static int extractMainColorHct(Bitmap bitmap) {
